@@ -36,6 +36,8 @@ export const CAP_NAMES = [
   'whatsappQuestionWindowMinutes',
   'whatsappMaxAudioSeconds',
   'contactWaReadsPerDay',
+  'webResearchPerDay',
+  'webSearchesPerDay',
 ] as const;
 export type CapName = (typeof CAP_NAMES)[number];
 
@@ -59,6 +61,8 @@ export const CAP_COLUMNS: Readonly<Record<CapName, string>> = {
   whatsappQuestionWindowMinutes: 'whatsapp_question_window_minutes',
   whatsappMaxAudioSeconds: 'whatsapp_max_audio_seconds',
   contactWaReadsPerDay: 'contact_wa_reads_per_day',
+  webResearchPerDay: 'web_research_per_day',
+  webSearchesPerDay: 'web_searches_per_day',
 };
 
 export interface RuntimeSettings {

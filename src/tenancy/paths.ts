@@ -39,6 +39,11 @@ export function businessDocumentRoot(businessId: string): string {
   return join(config.documentRoot, checkedId(businessId));
 }
 
+/** `<DOCUMENT_ROOT>/web/<businessId>` — screenshots kept by web research (a sibling tree, like `produced`). */
+export function webShotDir(businessId: string): string {
+  return join(config.documentRoot, 'web', checkedId(businessId));
+}
+
 /** `<root>/<businessId>` for a server-wide root the caller holds (the inbox root, a test root). */
 export function businessFolderUnder(root: string, businessId: string): string {
   return join(root, checkedId(businessId));

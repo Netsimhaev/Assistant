@@ -1,0 +1,236 @@
+/**
+ * Storage for web research runs (migration 087): one row per question the
+ * owner asked the assistant to look up on the open web, plus the screenshots
+ * it kept. Every call goes through a `BusinessDb`, so RLS scopes it; the
+ * `business_id` filter is still written out (two walls).
+ *
+ * State moves only by conditional UPDATE (`claimRun`, `setState`): two
+ * schedulers or a late heartbeat can race, and the loser must see `false`/
+ * `null`, never overwrite the winner.
+ */
+import { ulid } from 'ulid';
+import type { BusinessDb } from '../db/pool.js';
+
+export type ResearchState = 'queued' | 'running' | 'awaiting_human' | 'done' | 'interrupted' | 'failed';
+
+/**
+ * What a finished run found. Its shape is owned by the research agent's
+ * parser (a later task); the store keeps it as opaque JSON.
+ */
+export type VerifiedFindings = Record<string, unknown>;
+
+export interface ResearchRun {
+  runId: string;
+  jobId: string;
+  question: string;
+  constraints: string | null;
+  maxSites: number;
+  sendScreenshotTo: string | null;
+  state: ResearchState;
+  findings: VerifiedFindings | null;
+  reason: string | null;
+  searches: number;
+  pages: number;
+  leaseOwner: string | null;
+  leaseUntil: Date | null;
+  humanUntil: Date | null;
+  screenshotJobId: string | null;
+  createdAt: Date;
+  finishedAt: Date | null;
+  deliveredAt: Date | null;
+}
+
+interface RunRow {
+  run_id: string;
+  job_id: string;
+  question: string;
+  constraints: string | null;
+  max_sites: number;
+  send_screenshot_to: string | null;
+  state: ResearchState;
+  findings: VerifiedFindings | null;
+  reason: string | null;
+  searches: number;
+  pages: number;
+  lease_owner: string | null;
+  lease_until: Date | null;
+  human_until: Date | null;
+  screenshot_job_id: string | null;
+  created_at: Date;
+  finished_at: Date | null;
+  delivered_at: Date | null;
+}
+
+const COLUMNS = `run_id, job_id, question, constraints, max_sites, send_screenshot_to, state, findings, reason,
+  searches, pages, lease_owner, lease_until, human_until, screenshot_job_id, created_at, finished_at, delivered_at`;
+
+/** A lease not renewed within this long is stale (heartbeat is every 30 s). */
+export const LEASE_SECONDS = 90;
+
+function toRun(row: RunRow): ResearchRun {
+  return {
+    runId: row.run_id,
+    jobId: row.job_id,
+    question: row.question,
+    constraints: row.constraints,
+    maxSites: row.max_sites,
+    sendScreenshotTo: row.send_screenshot_to,
+    state: row.state,
+    findings: row.findings,
+    reason: row.reason,
+    searches: row.searches,
+    pages: row.pages,
+    leaseOwner: row.lease_owner,
+    leaseUntil: row.lease_until,
+    humanUntil: row.human_until,
+    screenshotJobId: row.screenshot_job_id,
+    createdAt: row.created_at,
+    finishedAt: row.finished_at,
+    deliveredAt: row.delivered_at,
+  };
+}
+
+export async function createRun(
+  db: BusinessDb,
+  input: { jobId: string; question: string; constraints: string | null; maxSites: number; sendScreenshotTo: string | null },
+): Promise<ResearchRun> {
+  const { rows } = await db.query<RunRow>(
+    `INSERT INTO web_research_runs (business_id, run_id, job_id, question, constraints, max_sites, send_screenshot_to)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)
+     RETURNING ${COLUMNS}`,
+    [db.businessId, ulid(), input.jobId, input.question, input.constraints, input.maxSites, input.sendScreenshotTo],
+  );
+  return toRun(rows[0]!);
+}
+
+/** `queued → running` once; a second claimer gets `null`. */
+export async function claimRun(db: BusinessDb, runId: string, leaseOwner: string): Promise<ResearchRun | null> {
+  const { rows } = await db.query<RunRow>(
+    `UPDATE web_research_runs
+        SET state = 'running', lease_owner = $3, lease_until = now() + make_interval(secs => $4)
+      WHERE business_id = $1 AND run_id = $2 AND state = 'queued'
+      RETURNING ${COLUMNS}`,
+    [db.businessId, runId, leaseOwner, LEASE_SECONDS],
+  );
+  const row = rows[0];
+  return row === undefined ? null : toRun(row);
+}
+
+/** Extends the lease; false when the run is gone, finished, or leased to someone else. */
+export async function heartbeat(db: BusinessDb, runId: string, leaseOwner: string): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `UPDATE web_research_runs SET lease_until = now() + make_interval(secs => $4)
+      WHERE business_id = $1 AND run_id = $2 AND lease_owner = $3 AND state IN ('running', 'awaiting_human')`,
+    [db.businessId, runId, leaseOwner, LEASE_SECONDS],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+export interface StatePatch {
+  humanUntil?: Date | null;
+  reason?: string | null;
+  screenshotJobId?: string | null;
+  deliveredAt?: Date | null;
+  pages?: number;
+}
+
+/** Moves the run to `to` only if it is currently in one of `from`; false otherwise. */
+export async function setState(
+  db: BusinessDb,
+  runId: string,
+  from: ResearchState[],
+  to: ResearchState,
+  patch: StatePatch = {},
+): Promise<boolean> {
+  const sets = ['state = $4'];
+  const params: unknown[] = [db.businessId, runId, from, to];
+  const add = (column: string, value: unknown): void => {
+    params.push(value);
+    sets.push(`${column} = $${params.length}`);
+  };
+  if (patch.humanUntil !== undefined) add('human_until', patch.humanUntil);
+  if (patch.reason !== undefined) add('reason', patch.reason);
+  if (patch.screenshotJobId !== undefined) add('screenshot_job_id', patch.screenshotJobId);
+  if (patch.deliveredAt !== undefined) add('delivered_at', patch.deliveredAt);
+  if (patch.pages !== undefined) add('pages', patch.pages);
+  const { rowCount } = await db.query(
+    `UPDATE web_research_runs SET ${sets.join(', ')}
+      WHERE business_id = $1 AND run_id = $2 AND state = ANY($3::text[])`,
+    params,
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+/** Ends the run with its findings. Only a run not already finished is touched. */
+export async function saveFindings(
+  db: BusinessDb,
+  runId: string,
+  findings: VerifiedFindings,
+  state: 'done' | 'interrupted' | 'failed',
+  reason: string | null,
+): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `UPDATE web_research_runs
+        SET findings = $3, state = $4, reason = $5, finished_at = now(), lease_until = NULL
+      WHERE business_id = $1 AND run_id = $2 AND state IN ('queued', 'running', 'awaiting_human')`,
+    [db.businessId, runId, JSON.stringify(findings), state, reason],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+export async function insertScreenshot(
+  db: BusinessDb,
+  input: { runId: string; url: string; title: string; storedPath: string; sha256: string },
+): Promise<string> {
+  const shotId = ulid();
+  await db.query(
+    `INSERT INTO web_screenshots (business_id, shot_id, run_id, url, title, stored_path, sha256)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [db.businessId, shotId, input.runId, input.url, input.title, input.storedPath, input.sha256],
+  );
+  return shotId;
+}
+
+/** Start of the charter-zone day, as SQL — the same expression the panel's spend-today uses. */
+const DAY_START = `(date_trunc('day', now() AT TIME ZONE $2) AT TIME ZONE $2)`;
+
+/** Runs created since local midnight in `timeZone` (the charter's zone). */
+export async function runsToday(db: BusinessDb, timeZone: string): Promise<number> {
+  const { rows } = await db.query<{ n: string }>(
+    `SELECT count(*) AS n FROM web_research_runs WHERE business_id = $1 AND created_at >= ${DAY_START}`,
+    [db.businessId, timeZone],
+  );
+  return Number(rows[0]?.n ?? 0);
+}
+
+/**
+ * Searches made today: the sum of `searches` over runs CREATED today. A run
+ * that straddles midnight counts all its searches on the day it started —
+ * simple, and it errs toward counting early.
+ */
+export async function searchesToday(db: BusinessDb, timeZone: string): Promise<number> {
+  const { rows } = await db.query<{ n: string }>(
+    `SELECT coalesce(sum(searches), 0) AS n FROM web_research_runs
+      WHERE business_id = $1 AND created_at >= ${DAY_START}`,
+    [db.businessId, timeZone],
+  );
+  return Number(rows[0]?.n ?? 0);
+}
+
+export async function incrementSearches(db: BusinessDb, runId: string): Promise<void> {
+  await db.query(
+    `UPDATE web_research_runs SET searches = searches + 1 WHERE business_id = $1 AND run_id = $2`,
+    [db.businessId, runId],
+  );
+}
+
+/** Runs still marked live whose lease ran out — their worker is gone. */
+export async function staleRuns(db: BusinessDb): Promise<ResearchRun[]> {
+  const { rows } = await db.query<RunRow>(
+    `SELECT ${COLUMNS} FROM web_research_runs
+      WHERE business_id = $1 AND state IN ('running', 'awaiting_human') AND lease_until < now()
+      ORDER BY created_at, run_id`,
+    [db.businessId],
+  );
+  return rows.map(toRun);
+}
