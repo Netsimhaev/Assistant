@@ -73,8 +73,8 @@ async function proxyWith(
   dialled: Dialled[] = [],
 ): Promise<EgressProxy> {
   const proxy = await startEgressProxy({
-    lookup,
     __testOnly: {
+      lookup,
       remap: (ip, port) => {
         dialled.push({ ip, port });
         return { host: '127.0.0.1', port: originPort };
@@ -352,7 +352,7 @@ describe('startEgressProxy — plain http', () => {
 
 describe('startEgressProxy — hardening', () => {
   it('listens on loopback only', async () => {
-    const proxy = await startEgressProxy({ lookup: table({}) });
+    const proxy = await startEgressProxy({ __testOnly: { lookup: table({}) } });
     cleanups.push(() => proxy.close());
     expect(proxy.port).toBeGreaterThan(0);
     const res = await request(proxy.port, 'CONNECT 127.0.0.1:443 HTTP/1.1\r\n\r\n');
@@ -368,7 +368,6 @@ describe('startEgressProxy — hardening', () => {
     try {
       mutable.isTest = false;
       proxy = await startEgressProxy({
-        lookup: table({ 'public.example': ['127.0.0.1'] }),
         __testOnly: {
           remap: (ip, port) => {
             dialled.push({ ip, port });
@@ -380,8 +379,9 @@ describe('startEgressProxy — hardening', () => {
       mutable.isTest = original;
     }
     cleanups.push(() => proxy.close());
-    const res = await request(proxy.port, 'CONNECT public.example:443 HTTP/1.1\r\n\r\n');
-    expect(res.status).toBe(403); // the real guard refused 127.0.0.1
+    // A literal, so no real DNS is consulted when the injected resolver is ignored.
+    const res = await request(proxy.port, 'CONNECT 127.0.0.1:443 HTTP/1.1\r\n\r\n');
+    expect(res.status).toBe(403); // the real guard refused 127.0.0.1; remap ignored
     expect(dialled).toEqual([]);
     expect(echo.connections()).toBe(0);
   });
@@ -389,13 +389,81 @@ describe('startEgressProxy — hardening', () => {
   it('close() ends open tunnels', async () => {
     const echo = await startEcho();
     const proxy = await startEgressProxy({
-      lookup: table({ 'public.example': [PUBLIC_IP] }),
-      __testOnly: { remap: () => ({ host: '127.0.0.1', port: echo.port }) },
+      __testOnly: { lookup: table({ 'public.example': [PUBLIC_IP] }), remap: () => ({ host: '127.0.0.1', port: echo.port }) },
     });
     const { socket, head } = await rawRequest(proxy.port, 'CONNECT public.example:443 HTTP/1.1\r\n\r\n');
     expect(statusOf(head)).toBe(200);
     const closed = new Promise<void>((r) => socket.on('close', () => r()));
     await proxy.close();
     await closed;
+  });
+
+  it('refuses a CONNECT whose lookup never settles, within the deadline', async () => {
+    const asked: string[] = [];
+    const proxy = await startEgressProxy({
+      __testOnly: {
+        lookup: (host) => {
+          asked.push(host);
+          return new Promise<LookupAddress[]>(() => undefined);
+        },
+        lookupDeadlineMs: 100,
+        remap: () => ({ host: '127.0.0.1', port: 1 }),
+      },
+    });
+    cleanups.push(() => proxy.close());
+    const started = Date.now();
+    const res = await request(proxy.port, 'CONNECT stuck.example:443 HTTP/1.1\r\n\r\n');
+    expect(res.status).toBe(403);
+    expect(asked).toEqual(['stuck.example']);
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(proxy.refused()).toBe(1);
+  });
+
+  it('refuses a plain-http request whose lookup never settles', async () => {
+    const proxy = await startEgressProxy({
+      __testOnly: { lookup: () => new Promise<LookupAddress[]>(() => undefined), lookupDeadlineMs: 100 },
+    });
+    cleanups.push(() => proxy.close());
+    const res = await request(proxy.port, 'GET http://stuck.example/ HTTP/1.1\r\nHost: stuck.example\r\n\r\n');
+    expect(res.status).toBe(403);
+    expect(proxy.refused()).toBe(1);
+  });
+
+  it('refuses with 503 once the pending-lookup cap is reached, without calling the resolver', async () => {
+    let calls = 0;
+    const proxy = await startEgressProxy({
+      __testOnly: {
+        lookup: () => {
+          calls += 1;
+          return new Promise<LookupAddress[]>(() => undefined);
+        },
+        lookupDeadlineMs: 50,
+        maxPendingLookups: 2,
+      },
+    });
+    cleanups.push(() => proxy.close());
+    // Two lookups time out (403) but never settle, so they keep their slots.
+    expect((await request(proxy.port, 'CONNECT a.example:443 HTTP/1.1\r\n\r\n')).status).toBe(403);
+    expect((await request(proxy.port, 'CONNECT b.example:443 HTTP/1.1\r\n\r\n')).status).toBe(403);
+    expect(calls).toBe(2);
+    expect((await request(proxy.port, 'CONNECT c.example:443 HTTP/1.1\r\n\r\n')).status).toBe(503);
+    expect((await request(proxy.port, 'GET http://d.example/ HTTP/1.1\r\nHost: d.example\r\n\r\n')).status).toBe(503);
+    expect(calls).toBe(2);
+    expect(proxy.refused()).toBe(4);
+  });
+
+  it('frees a lookup slot when the lookup settles', async () => {
+    const echo = await startEcho();
+    const proxy = await startEgressProxy({
+      __testOnly: {
+        lookup: table({ 'public.example': [PUBLIC_IP] }),
+        maxPendingLookups: 1,
+        remap: () => ({ host: '127.0.0.1', port: echo.port }),
+      },
+    });
+    cleanups.push(() => proxy.close());
+    for (let i = 0; i < 3; i += 1) {
+      expect((await request(proxy.port, 'CONNECT public.example:443 HTTP/1.1\r\n\r\n')).status).toBe(200);
+    }
   });
 });

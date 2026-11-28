@@ -29,9 +29,15 @@
  * Nothing about a request is logged — no host, no URL. Only the refusal
  * counter leaves this module.
  *
+ * Resource bounds: each lookup races EGRESS_LOOKUP_DEADLINE_MS (expiry is a
+ * counted refusal), at most EGRESS_MAX_PENDING_LOOKUPS are outstanding (503
+ * above that, also counted), the server accepts EGRESS_MAX_CONNECTIONS, and
+ * every client socket has an idle timeout from the moment it is handled.
+ *
  * Test seams live under `__testOnly` and are inert unless `config.isTest`
  * (the pattern of `src/external/http.ts`). `remap` lets a test send an
- * approved dial to a local server; it is applied only AFTER the guard has
+ * approved dial to a local server (`lookup` and the two bounds are the other
+ * seams; production always uses the system resolver); it is applied only AFTER the guard has
  * approved the real address, so it cannot loosen the guard.
  */
 import { createServer, request as httpRequest, type IncomingMessage, type ServerResponse, type IncomingHttpHeaders, type OutgoingHttpHeaders } from 'node:http';
@@ -46,12 +52,17 @@ export type LookupFn = (host: string) => Promise<LookupAddress[]>;
 
 /** TEST ONLY — ignored outside NODE_ENV=test. */
 export interface EgressProxyTestOnly {
+  /** Replaces the system resolver. */
+  lookup?: LookupFn;
+  /** Replaces EGRESS_LOOKUP_DEADLINE_MS. */
+  lookupDeadlineMs?: number;
+  /** Replaces EGRESS_MAX_PENDING_LOOKUPS. */
+  maxPendingLookups?: number;
   /** Where an approved dial to `ip:port` actually goes. Called only after the guard approved `ip`. */
   remap?: (ip: string, port: number) => { host: string; port: number };
 }
 
 export interface EgressProxyOptions {
-  lookup?: LookupFn;
   __testOnly?: EgressProxyTestOnly;
 }
 
@@ -62,6 +73,15 @@ export interface EgressProxy {
 }
 
 export const EGRESS_IDLE_TIMEOUT_MS = 60_000;
+/** A lookup that has not answered by then is refused (the page waits no longer). */
+export const EGRESS_LOOKUP_DEADLINE_MS = 5_000;
+/**
+ * Lookups still outstanding (including ones whose deadline passed but which
+ * have not settled — `dns.lookup` holds a libuv threadpool slot until then).
+ * Above this, a new request is refused with 503.
+ */
+export const EGRESS_MAX_PENDING_LOOKUPS = 16;
+export const EGRESS_MAX_CONNECTIONS = 64;
 const CONNECT_PORTS: ReadonlySet<number> = new Set([443, 80]);
 const HTTP_PORT = 80;
 const HOSTNAME_SHAPE = /^[a-z0-9_.-]{1,253}$/;
@@ -115,11 +135,14 @@ function parseConnectTarget(target: string): { host: string; port: number } | nu
   return null;
 }
 
-type Verdict = { kind: 'ok'; ip: string } | { kind: 'refused' } | { kind: 'unresolved' };
+type Verdict = { kind: 'ok'; ip: string } | { kind: 'refused' } | { kind: 'unresolved' } | { kind: 'busy' };
 
 export async function startEgressProxy(options: EgressProxyOptions = {}): Promise<EgressProxy> {
   const seams: EgressProxyTestOnly = config.isTest ? (options.__testOnly ?? {}) : {};
-  const lookup = options.lookup ?? systemLookup;
+  const lookup = seams.lookup ?? systemLookup;
+  const lookupDeadlineMs = seams.lookupDeadlineMs ?? EGRESS_LOOKUP_DEADLINE_MS;
+  const maxPending = seams.maxPendingLookups ?? EGRESS_MAX_PENDING_LOOKUPS;
+  let pendingLookups = 0;
   let refusedCount = 0;
   const sockets = new Set<Socket | Duplex>();
 
@@ -132,11 +155,31 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
   /** Every resolved address must pass; the dialled IP is one of those checked. */
   const judge = async (host: string): Promise<Verdict> => {
     if (isIP(host) !== 0) return isForbiddenAddress(host) ? { kind: 'refused' } : { kind: 'ok', ip: host };
+    if (pendingLookups >= maxPending) return { kind: 'busy' };
+    pendingLookups += 1;
+    // The slot is released when the lookup itself settles, not when we stop
+    // waiting: a timed-out lookup still occupies the resolver.
+    const underlying = Promise.resolve()
+      .then(() => lookup(host))
+      .finally(() => {
+        pendingLookups -= 1;
+      });
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), lookupDeadlineMs);
+    });
     let addresses: LookupAddress[];
     try {
-      addresses = await lookup(host);
+      const answer = await Promise.race([underlying, deadline]);
+      if (answer === 'timeout') {
+        underlying.catch(() => undefined);
+        return { kind: 'refused' };
+      }
+      addresses = answer;
     } catch {
       return { kind: 'unresolved' };
+    } finally {
+      clearTimeout(timer);
     }
     if (addresses.length === 0 || addresses.some((a) => isForbiddenAddress(a.address))) return { kind: 'refused' };
     const first = addresses[0];
@@ -170,8 +213,24 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
     res.end();
   };
 
+  const busyRaw = (socket: Duplex): void => {
+    refusedCount += 1;
+    socket.end('HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+  };
+
+  const busyResponse = (res: ServerResponse): void => {
+    refusedCount += 1;
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
+    res.writeHead(503, { 'content-length': '0', connection: 'close' });
+    res.end();
+  };
+
   const server = createServer({ maxHeaderSize: 16_384 });
   server.setTimeout(EGRESS_IDLE_TIMEOUT_MS);
+  server.maxConnections = EGRESS_MAX_CONNECTIONS;
   server.on('connection', (s: Socket) => {
     track(s);
     s.on('error', () => s.destroy());
@@ -183,6 +242,8 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
 
   server.on('connect', (req: IncomingMessage, clientSocket: Duplex, head: Buffer) => {
     clientSocket.on('error', () => clientSocket.destroy());
+    // Bounded from the first moment, including while the lookup is pending.
+    (clientSocket as Socket).setTimeout?.(EGRESS_IDLE_TIMEOUT_MS, () => clientSocket.destroy());
     const target = parseConnectTarget(req.url ?? '');
     if (target === null || !CONNECT_PORTS.has(target.port)) {
       refuseRaw(clientSocket);
@@ -194,6 +255,10 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
         refuseRaw(clientSocket);
         return;
       }
+      if (verdict.kind === 'busy') {
+        busyRaw(clientSocket);
+        return;
+      }
       if (verdict.kind === 'unresolved') {
         clientSocket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
         return;
@@ -201,7 +266,6 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
       const dial = dialTarget(verdict.ip, target.port);
       const upstream = track(netConnect({ host: dial.host, port: dial.port }));
       upstream.setTimeout(EGRESS_IDLE_TIMEOUT_MS, () => upstream.destroy());
-      (clientSocket as Socket).setTimeout?.(EGRESS_IDLE_TIMEOUT_MS, () => clientSocket.destroy());
       let established = false;
       upstream.once('connect', () => {
         established = true;
@@ -218,10 +282,11 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
       });
       upstream.on('close', () => clientSocket.destroy());
       clientSocket.on('close', () => upstream.destroy());
-    });
+    }).catch(() => clientSocket.destroy());
   });
 
   server.on('request', (req: IncomingMessage, res: ServerResponse) => {
+    req.socket.setTimeout(EGRESS_IDLE_TIMEOUT_MS, () => req.socket.destroy());
     let url: URL;
     try {
       url = new URL(req.url ?? '');
@@ -243,6 +308,10 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
     void judge(host).then((verdict) => {
       if (verdict.kind === 'refused') {
         refuseResponse(res);
+        return;
+      }
+      if (verdict.kind === 'busy') {
+        busyResponse(res);
         return;
       }
       if (verdict.kind === 'unresolved') {
@@ -272,7 +341,7 @@ export async function startEgressProxy(options: EgressProxyOptions = {}): Promis
       upstream.on('error', () => badGateway(res));
       res.on('close', () => upstream.destroy());
       req.pipe(upstream);
-    });
+    }).catch(() => res.destroy());
   });
 
   await new Promise<void>((resolve, reject) => {
