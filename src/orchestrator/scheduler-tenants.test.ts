@@ -27,6 +27,7 @@ const SERVER: ServerRuntime = {
   documentInboxRoot: null,
   production: { available: false, sofficePath: null, chromiumPath: null },
   warnings: [],
+  webSearch: null,
   overrides: {},
 };
 

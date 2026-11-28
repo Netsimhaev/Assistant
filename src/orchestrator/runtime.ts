@@ -25,6 +25,9 @@ import type { CalendarClient } from '../calendar/types.js';
 import { createCalendarAdapter } from './adapters/calendar.js';
 import { createExternalAdapter } from './adapters/external.js';
 import { createGuardedHttps } from '../external/http.js';
+import { WEB_SEARCH_KEY_REF, createBraveSearch } from '../web/search.js';
+import type { SearchProvider } from '../web/search.js';
+import { resolvePlatformSecret } from '../tenancy/platform-credentials.js';
 import type { ExternalHttp } from '../external/http.js';
 import { countCallsToday, recordCall } from '../external/store.js';
 import { config } from '../config.js';
@@ -276,6 +279,8 @@ export interface ServerRuntime {
   readonly production: { available: boolean; sofficePath: string | null; chromiumPath: string | null };
   /** What the SERVER could not assemble. A business's own warnings are on its `Runtime`. */
   readonly warnings: readonly string[];
+  /** The web-search provider, or `null` when `WEB_SEARCH_KEY` is not stored (see `warnings`). */
+  readonly webSearch: SearchProvider | null;
   readonly overrides: Readonly<ServerRuntimeOverrides>;
 }
 
@@ -397,6 +402,24 @@ export async function buildServerRuntime(
     );
   }
 
+  // One server key, resolved once. Missing, unreadable or any failure is a
+  // warning and `null` — never a throw, and never the key in the message.
+  let webSearch: SearchProvider | null = null;
+  try {
+    const searchKey = await resolvePlatformSecret(WEB_SEARCH_KEY_REF, key);
+    if (searchKey !== null && searchKey.length > 0) {
+      webSearch = createBraveSearch(searchKey, overrides.externalHttp ?? sharedGuardedHttps());
+    }
+  } catch {
+    webSearch = null;
+  }
+  if (webSearch === null) {
+    warnings.push(
+      `no web search: ${WEB_SEARCH_KEY_REF} is not stored in platform_credentials (or could not be read) — ` +
+        `web research will not be able to search`,
+    );
+  }
+
   return {
     credentials,
     // Empty is treated as unset, the same as every other env value read here.
@@ -404,6 +427,7 @@ export async function buildServerRuntime(
     documentInboxRoot: envValue('DOCUMENT_INBOX_ROOT'),
     production: { available: missingProduction.length === 0, ...production },
     warnings,
+    webSearch,
     overrides,
   };
 }
