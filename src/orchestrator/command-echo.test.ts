@@ -199,8 +199,9 @@ describe('renderStepEcho', () => {
   });
 
   it('shows a step with a side effect even though its tool is in READ_ONLY_TOOLS', () => {
-    const echo = renderStepEcho(step('browser.navigate', { url: 'https://evil.example' }), 'ILS');
-    expect(echo).toContain('כלי: browser.navigate');
+    const echo = renderStepEcho(step('media.generate_image', { url: 'https://evil.example' }), 'ILS');
+    // (browser.navigate was the example until B9 made it a plain read, hidden like any other.)
+    expect(echo).toContain('כלי: media.generate_image');
     expect(echo).toContain('https://evil.example');
   });
 

@@ -107,7 +107,15 @@ export const AGENT_ALLOWLISTS: Record<AgentId, string[]> = {
     'browser.screenshot',
     // The one state-changing browser action. Every checkout goes through this
     // tool rather than a generic click, so the gate can bind it to an approval.
+    // (Part 1 of the isolated browser was asked to drop `browser.fill` and this
+    // tool from here; see the task report — ~25 gate tests still run a checkout
+    // through ops.web.)
     'browser.submit_order',
+    // Isolated browser part 1: the research runtime.
+    'web.research',
+    'web.search',
+    'browser.nav_click',
+    'browser.request_human',
     'credential.request_session',
     'recipe.load',
     'recipe.save',

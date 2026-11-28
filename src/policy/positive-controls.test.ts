@@ -208,13 +208,14 @@ describe('read-only must mean no side effect, not merely no action class', () =>
   it('redacts a read-only tool that nonetheless leaves the instance', async () => {
     const bundle = await withBusiness(BUSINESS, (bdb) => installCharter(bdb, buildCharter()));
 
-    // browser.navigate is in READ_ONLY_TOOLS *and* OUTBOUND_TOOLS. It carries
-    // no action class, so it short-circuited past redaction — making a URL an
-    // unredacted egress channel.
+    // media.generate_image is in READ_ONLY_TOOLS *and* OUTBOUND_TOOLS. It carries
+    // no action class, so it short-circuited past redaction — making its prompt
+    // an unredacted egress channel. (browser.navigate was the example until it
+    // left OUTBOUND_TOOLS in isolated-browser part 1, B9.)
     const decision = await evaluateFor(
-      'browser.navigate',
-      { url: 'https://supplier.example/?ref=123456789' },
-      ctx(bundle, { agent: 'ops.web' }),
+      'media.generate_image',
+      { prompt: 'a poster with ref=123456789' },
+      ctx(bundle, { agent: 'prod.media' }),
     );
 
     expect(decision.outcome).toBe('allow');
@@ -225,9 +226,9 @@ describe('read-only must mean no side effect, not merely no action class', () =>
   it('holds quiet hours over an outbound read-only tool too', async () => {
     const bundle = await withBusiness(BUSINESS, (bdb) => installCharter(bdb, buildCharter()));
     const decision = await evaluateFor(
-      'browser.navigate',
-      { url: 'https://supplier.example/' },
-      ctx(bundle, { agent: 'ops.web', now: new Date('2026-08-18T00:00:00.000Z') }),
+      'media.generate_image',
+      { prompt: 'a poster' },
+      ctx(bundle, { agent: 'prod.media', now: new Date('2026-08-18T00:00:00.000Z') }),
     );
 
     expect(decision.outcome).toBe('deny');

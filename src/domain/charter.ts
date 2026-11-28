@@ -178,8 +178,8 @@ const MinorAmount = z.number().int().nonnegative();
 export const KNOWN_TOOL_NAMES: ReadonlySet<string> = new Set([
   'accounting.read', 'accounting.write', 'agent.request_help', 'artifact.read',
   'assert.evaluate', 'brand.check', 'browser.click', 'browser.fill',
-  'browser.navigate', 'browser.screenshot', 'browser.snapshot',
-  'browser.submit_order', 'calendar.propose_slots', 'calendar.read',
+  'browser.nav_click', 'browser.navigate', 'browser.request_human',
+  'browser.screenshot', 'browser.snapshot', 'browser.submit_order', 'calendar.propose_slots', 'calendar.read',
   'calendar.write', 'chart.render', 'charter.apply_amendment',
   'charter.evaluate', 'charter.propose_amendment', 'charter.read',
   'charter.voice', 'code_execution', 'commitment.make', 'contract.sign',
@@ -195,6 +195,7 @@ export const KNOWN_TOOL_NAMES: ReadonlySet<string> = new Set([
   'recipe.save', 'refund.issue', 'render.markdown', 'schema.map',
   'tasks.read', 'tasks.update_state', 'template.load', 'template.render',
   'wa.can_send_freeform', 'wa.conversation_state', 'wa.send_message',
+  'web.research', 'web.search',
 ]);
 
 /**

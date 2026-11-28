@@ -20,7 +20,7 @@ import { ingestsExternalContent, isOutbound } from '../policy/classify.js';
  * every document would cost one more billed curator call outside the daily
  * production cap (`doc.produce` reads sources, so the table below says yes).
  */
-export const NOT_CURATED_TOOLS: readonly string[] = ['doc.produce'];
+export const NOT_CURATED_TOOLS: readonly string[] = ['doc.produce', 'web.research'];
 
 export function jobQualifiesForCuration(plan: Plan): boolean {
   if (plan.steps.some((step) => NOT_CURATED_TOOLS.includes(step.toolName))) return false;

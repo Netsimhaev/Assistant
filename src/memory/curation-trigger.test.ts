@@ -36,6 +36,10 @@ describe('which jobs the curator runs on', () => {
     expect(jobQualifiesForCuration(planWith(['mail.draft', 'tasks.update_state']))).toBe(false);
   });
 
+  it('a research plan is not curated', () => {
+    expect(jobQualifiesForCuration(planWith(['web.research']))).toBe(false);
+  });
+
   it('does not run on an empty plan', () => {
     expect(jobQualifiesForCuration(planWith([]))).toBe(false);
   });

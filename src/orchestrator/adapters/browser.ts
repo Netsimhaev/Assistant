@@ -24,6 +24,10 @@ import type { ExternalAdapter } from './types.js';
  * test (`adapters.test.ts`) derives the expected set from `classify.ts` and
  * checks `serves` against it, so a new `browser.` tool that forgets to update
  * this list fails the suite instead of drifting silently.
+ *
+ * `browser.nav_click` and `browser.request_human` are served by the research
+ * runtime, not by this plan adapter; they are listed so that a plan which ever
+ * names them gets `browser_not_implemented` rather than "no adapter".
  */
 export const browserAdapter: ExternalAdapter = {
   system: 'browser',
@@ -35,6 +39,8 @@ export const browserAdapter: ExternalAdapter = {
     'browser.submit_order',
     'browser.snapshot',
     'browser.screenshot',
+    'browser.nav_click',
+    'browser.request_human',
     'credential.request_session',
   ],
   async execute() {
