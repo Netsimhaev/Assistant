@@ -107,9 +107,9 @@ export const AGENT_ALLOWLISTS: Record<AgentId, string[]> = {
     'browser.screenshot',
     // The one state-changing browser action. Every checkout goes through this
     // tool rather than a generic click, so the gate can bind it to an approval.
-    // (Part 1 of the isolated browser was asked to drop `browser.fill` and this
-    // tool from here; see the task report — ~25 gate tests still run a checkout
-    // through ops.web.)
+    // Spec docs/superpowers/specs/2026-11-28-isolated-browser-design.md §6.3;
+    // part 1 keeps `browser.fill` and this tool unreachable because the research
+    // agent's SDK mapping exposes only the six mcp__web__ tools.
     'browser.submit_order',
     // Isolated browser part 1: the research runtime.
     'web.research',

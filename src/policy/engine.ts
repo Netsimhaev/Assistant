@@ -256,8 +256,8 @@ export async function evaluateToolCall(
   const facts: ActionFacts =
     externalClass === null ? builtFacts : { ...builtFacts, actionClass: externalClass };
   if (facts.actionClass === null) {
-    // Three tools are in READ_ONLY_TOOLS *and* OUTBOUND_TOOLS —
-    // `browser.navigate`, `media.generate_image`, `media.generate_video`. They
+    // Some tools are in READ_ONLY_TOOLS *and* OUTBOUND_TOOLS —
+    // `media.generate_image`, `media.generate_video`. They
     // carry no action class, so the class-based steps below cannot judge them,
     // but they do leave the instance: skipping quiet hours and redaction for
     // them made a URL an unredacted egress channel.
