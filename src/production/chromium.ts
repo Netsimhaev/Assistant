@@ -96,10 +96,14 @@ export interface ChromiumPrinterOptions {
 export const CLOSE_TIMEOUT_MS = 5_000;
 export const RSS_SAMPLE_INTERVAL_MS = 100;
 
-/** Environment variables Chromium may see. Nothing that can carry a secret. */
-const ENV_ALLOWLIST = ['PATH', 'HOME', 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'WINDIR', 'LOCALAPPDATA', 'FONTCONFIG_PATH', 'FONTCONFIG_FILE'];
+/**
+ * Environment variables Chromium may see. Nothing that can carry a secret.
+ * Shared with the research browser (`src/web/local-chromium-host.ts`).
+ */
+export const ENV_ALLOWLIST: readonly string[] = ['PATH', 'HOME', 'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'WINDIR', 'LOCALAPPDATA', 'FONTCONFIG_PATH', 'FONTCONFIG_FILE'];
 
-function childEnv(): Record<string, string> {
+/** The allowlisted slice of the process env — never the whole env. */
+export function chromiumChildEnv(): Record<string, string> {
   const env: Record<string, string> = {};
   for (const key of ENV_ALLOWLIST) {
     const value = process.env[key];
@@ -160,7 +164,7 @@ export async function treeRssBytes(pid: number, proc: ProcReader = LINUX_PROC): 
  * Playwright's own kill, which signals the browser's whole process group;
  * this walk is the backstop for a descendant that left the group.
  */
-async function killTree(pid: number | undefined, killServer: () => Promise<void>): Promise<void> {
+export async function killTree(pid: number | undefined, killServer: () => Promise<void>): Promise<void> {
   if (process.platform === 'linux' && pid !== undefined) {
     const pids = await treePids(pid, LINUX_PROC).catch(() => [pid]);
     for (const p of pids.filter((x) => x !== pid).reverse()) {
@@ -190,7 +194,7 @@ export async function launchOfflineBrowser(executablePath: string, timeoutMs: nu
   const server = await chromium.launchServer({
     executablePath,
     args: process.env['CHROMIUM_NO_SANDBOX'] === '1' ? ['--no-sandbox'] : [],
-    env: childEnv(),
+    env: chromiumChildEnv(),
     timeout: timeoutMs,
   });
   const pid = server.process().pid;
@@ -249,6 +253,38 @@ function launchPlaywright(executablePath: string): BrowserLauncher {
 /** The tree sampler production uses: `/proc` on Linux, none elsewhere (see the module docblock). */
 export function defaultTreeSampler(): ((pid: number) => Promise<number | null>) | null {
   return process.platform === 'linux' ? (pid: number) => treeRssBytes(pid) : null;
+}
+
+/**
+ * The RSS tree watchdog: samples the tree rooted at `pid` every `intervalMs`
+ * and calls `onOver` when it is above `capBytes`. A tick is skipped while the
+ * previous sample is still walking /proc, so slow reads never pile up into
+ * overlapping walks. A failed or `null` sample is not "over". Returns the
+ * timer; the caller clears it. Shared by `runGuarded` and the research
+ * browser (`src/web/local-chromium-host.ts`).
+ */
+export function startTreeWatchdog(
+  pid: number,
+  sample: (pid: number) => Promise<number | null>,
+  capBytes: number,
+  intervalMs: number,
+  onOver: () => void,
+): ReturnType<typeof setInterval> {
+  let sampling = false;
+  return setInterval(() => {
+    if (sampling) return;
+    sampling = true;
+    sample(pid)
+      .finally(() => {
+        sampling = false;
+      })
+      .then(
+        (rss) => {
+          if (rss !== null && rss > capBytes) onOver();
+        },
+        () => undefined,
+      );
+  }, intervalMs);
 }
 
 /** The caps one guarded browser run is held to. */
@@ -343,27 +379,11 @@ export async function runGuarded<S extends BrowserProcess, T>(
       signal.throwIfAborted();
       const sample = guard.sample;
       if (sample !== null && s.pid !== undefined) {
-        const pid = s.pid;
-        // A tick is skipped while the previous sample is still walking
-        // /proc, so slow reads never pile up into overlapping walks.
-        let sampling = false;
-        watchdog = setInterval(() => {
-          if (sampling) return;
-          sampling = true;
-          sample(pid)
-            .finally(() => {
-              sampling = false;
-            })
-            .then(
-              (rss) => {
-                if (rss !== null && rss > capBytes && !finished) {
-                  killNow(s);
-                  failMemory(guard.memoryError(guard.capMb));
-                }
-              },
-              () => undefined,
-            );
-        }, guard.intervalMs);
+        watchdog = startTreeWatchdog(s.pid, sample, capBytes, guard.intervalMs, () => {
+          if (finished) return;
+          killNow(s);
+          failMemory(guard.memoryError(guard.capMb));
+        });
       }
       return await use(s);
     } finally {
