@@ -424,7 +424,7 @@ describe('createGuardedHttps — hardening', () => {
 });
 
 describe('the __testOnly seam is named only in tests', () => {
-  it('appears in no production file under src/ except its defining module', () => {
+  it('appears in no production file under src/ except its defining modules', () => {
     const root = fileURLToPath(new URL('../', import.meta.url));
     const offenders: string[] = [];
     let scanned = 0;
@@ -435,7 +435,8 @@ describe('the __testOnly seam is named only in tests', () => {
         else if (entry.name.endsWith('.ts') && !entry.name.endsWith('.test.ts')) {
           scanned += 1;
           const rel = relative(root, full).split(sep).join('/');
-          if (rel === 'external/http.ts') continue;
+          // The egress proxy has its own config.isTest-gated seam (src/web/egress-proxy.ts).
+          if (rel === 'external/http.ts' || rel === 'web/egress-proxy.ts') continue;
           if (readFileSync(full, 'utf8').includes('__testOnly')) offenders.push(rel);
         }
       }
