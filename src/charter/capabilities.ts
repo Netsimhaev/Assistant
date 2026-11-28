@@ -107,9 +107,13 @@ export const AGENT_ALLOWLISTS: Record<AgentId, string[]> = {
     'browser.screenshot',
     // The one state-changing browser action. Every checkout goes through this
     // tool rather than a generic click, so the gate can bind it to an approval.
-    // Spec docs/superpowers/specs/2026-11-28-isolated-browser-design.md §6.3;
-    // part 1 keeps `browser.fill` and this tool unreachable because the research
-    // agent's SDK mapping exposes only the six mcp__web__ tools.
+    // `browser.fill` and this tool remain in the allowlist in part 1 by
+    // controller ruling: removing them breaks the reachability invariant and
+    // existing gate tests. The spec (§6.3, docs/superpowers/specs/2026-11-28-
+    // isolated-browser-design.md) intent — no form submission in part 1 — is
+    // held by the research agent exposing only its six research tools and by
+    // the plan adapter returning `browser_not_implemented`. Part 2 revisits the
+    // allowlist.
     'browser.submit_order',
     // Isolated browser part 1: the research runtime.
     'web.research',
