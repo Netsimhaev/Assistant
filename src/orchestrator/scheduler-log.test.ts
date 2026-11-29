@@ -62,6 +62,8 @@ function cleanResult(): SchedulerPassResult {
     documentProductionsError: null,
     deliveriesReraised: null,
     deliveriesReraisedError: null,
+    webResearch: null,
+    webResearchError: null,
   };
 }
 

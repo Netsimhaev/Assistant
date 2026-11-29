@@ -80,6 +80,7 @@ import type { CalendarClient } from '../calendar/types.js';
 import { scrubOldMailBodies } from './mail-retention.js';
 import type { CloseVerifiedResult } from './verify.js';
 import type { Runtime } from './runtime.js';
+import type { ResearchRunner } from '../web/runner.js';
 
 export interface TickResult {
   /** Approvals whose fuse ran out on this tick. */
@@ -859,6 +860,15 @@ export interface SchedulerPassResult {
    */
   deliveriesReraised: ReraiseResult | null;
   deliveriesReraisedError: string | null;
+  /**
+   * Web research (isolated browser): the runs this pass swept (stale lease →
+   * `interrupted`, delivered once) and the queued runs it started in the
+   * process's runner. `null` = did not run — no runner was handed in, or it
+   * threw (`webResearchError` then says why). The runs themselves are not
+   * in the pass: they live in the runner, outside its deadline.
+   */
+  webResearch: { swept: number; started: number } | null;
+  webResearchError: string | null;
 }
 
 /**
@@ -985,6 +995,11 @@ export async function schedulerPass(
     calendarClient?: CalendarClient;
     /** Test seams for the production loop; production leaves them unset and uses the runtime's tools. */
     production?: Pick<RunProductionsOptions, 'drafter' | 'judge' | 'printer' | 'renderer' | 'onFinished' | 'documentRoot' | 'pdfAssets'>;
+    /**
+     * The process's research runner (`src/web/runner.ts`). The pass only
+     * sweeps and starts; absent, web research does not run on this pass.
+     */
+    researchRunner?: ResearchRunner;
   },
 ): Promise<SchedulerPassResult> {
   // Every stage below — the tick included — runs on a connection of its own
@@ -1320,6 +1335,29 @@ export async function schedulerPass(
   // field, and the judging step reads `judge` alone.
   const due = await stage((db) => runDueJobs(db, { ...options, runtime }));
 
+  // Web research, right after the plans: a `web.research` step that ran
+  // this very pass queued its run, and it starts now. Stale runs are swept
+  // first, so a slot a dead worker held is not counted twice. Only the start
+  // happens here — the run is a detached task in the runner, outside this
+  // pass and its deadline (spec §10.2). The delivery seams are this pass's:
+  // the messenger built from this pass's charter, and the email alert.
+  let webResearch: { swept: number; started: number } | null = null;
+  let webResearchError: string | null = null;
+  if (options.researchRunner !== undefined) {
+    const runner = options.researchRunner;
+    const delivery = {
+      messenger: whatsappMessenger,
+      ...(runtime.notify?.sendAlert !== undefined ? { sendAlert: runtime.notify.sendAlert } : {}),
+    };
+    try {
+      const swept = await runner.sweepStale(businessId, delivery);
+      const started = await runner.startQueued(businessId, delivery);
+      webResearch = { swept, started };
+    } catch (err) {
+      webResearchError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   // Right after the plans (spec §5.5): a production `doc.produce` queued
   // this very pass is drafted now. Its own time budget bounds how long the
   // rest of the pass waits. Isolated like every other stage.
@@ -1598,6 +1636,8 @@ export async function schedulerPass(
     documentProductionsError,
     deliveriesReraised,
     deliveriesReraisedError,
+    webResearch,
+    webResearchError,
   };
 }
 

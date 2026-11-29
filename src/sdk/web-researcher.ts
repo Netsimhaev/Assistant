@@ -32,6 +32,7 @@ import {
   type PageSnapshot,
 } from '../web/browser-host.js';
 import { SearchError, type SearchResult } from '../web/search.js';
+import type { BusinessDb } from '../db/pool.js';
 import { createGateHook, type GateHookBinding } from './gate-hook.js';
 import { ALWAYS_DISALLOWED_SDK_TOOLS, sdkToolsFor } from './tool-names.js';
 
@@ -247,6 +248,34 @@ export function buildResearchSystemPrompt(maxSites: number): string {
   ].join('\n');
 }
 
+/**
+ * The gate binding of a research run: either a held connection (`db`, the
+ * live script — a CLI holds one connection for its life anyway), or a scope
+ * that lends a FRESH connection to each gate decision (`withDb`, the
+ * scheduler's runner). A run lasts up to ten minutes and must not pin a
+ * pooled connection for that long; each decision takes one and gives it
+ * back. Every field but the connection is read per decision, so the runner
+ * may flip `provenance` on this same object mid-run (spec §10.1).
+ */
+export type ResearchGateBinding = Omit<GateHookBinding, 'db'> &
+  ({ db: BusinessDb; withDb?: never } | { withDb: <T>(fn: (db: BusinessDb) => Promise<T>) => Promise<T>; db?: never });
+
+/** The PreToolUse hook for a research binding — one per decision when it lends connections. */
+function researchGateHook(binding: ResearchGateBinding): ReturnType<typeof createGateHook> {
+  if (binding.db !== undefined) return createGateHook(binding as GateHookBinding);
+  // A per-decision hook would only validate `documentRoot` at the first call;
+  // ops.web holds no path tool, so the only legal value is null — said here.
+  if (binding.documentRoot !== null) {
+    throw new Error('runWebResearcher: a binding that lends connections must have documentRoot null');
+  }
+  const withDb = binding.withDb;
+  return (input: unknown) =>
+    withDb((db) => {
+      const { withDb: _scope, ...rest } = binding;
+      return createGateHook({ ...rest, db })(input);
+    });
+}
+
 export interface WebResearchInput {
   question: string;
   constraints: string | null;
@@ -258,7 +287,7 @@ export interface WebResearchInput {
    * job's id. The runner may switch `provenance` to `open_web` on the same
    * object after the first page (spec §10.1); the hook reads it per decision.
    */
-  binding: GateHookBinding;
+  binding: ResearchGateBinding;
   signal: AbortSignal;
 }
 
@@ -303,7 +332,7 @@ export function buildWebResearcherOptions(
     permissionMode: 'default',
     abortController,
     hooks: {
-      PreToolUse: [{ hooks: [createGateHook(input.binding)] }],
+      PreToolUse: [{ hooks: [researchGateHook(input.binding)] }],
     },
   };
 }

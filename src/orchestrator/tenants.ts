@@ -47,6 +47,7 @@ import { listActiveBusinesses } from '../tenancy/platform.js';
 import { canonicalHash } from '../util/canonical.js';
 import { businessRuntime, type Runtime, type ServerRuntime } from './runtime.js';
 import { schedulerPass, type SchedulerPassResult } from './scheduler.js';
+import type { ResearchRunner } from '../web/runner.js';
 
 /** How long one business's pass may run before the loop stops waiting for it. */
 export const SCHEDULER_BUSINESS_DEADLINE_MS = 120_000;
@@ -84,7 +85,7 @@ export interface TenantPassReport {
 
 export type TenantPass = (
   businessId: string,
-  options: { runtime: Runtime; now?: Date },
+  options: { runtime: Runtime; now?: Date; researchRunner?: ResearchRunner },
 ) => Promise<SchedulerPassResult>;
 
 export interface RunAllBusinessesOptions {
@@ -99,6 +100,12 @@ export interface RunAllBusinessesOptions {
    * failed pass; a failure is in `TenantPassReport.failed` and the audit row.
    */
   onPass?: (businessId: string, result: SchedulerPassResult, warnings: readonly string[]) => void;
+  /**
+   * The process's one research runner (`src/web/runner.ts`), handed to every
+   * business's pass: the pass only starts and sweeps runs; the runs themselves
+   * live in the runner, outside every pass and its deadline.
+   */
+  researchRunner?: ResearchRunner;
   /** Test seam: replaces `schedulerPass`. Production leaves it unset. */
   pass?: TenantPass;
   /** Test seam: replaces the heartbeat writes. Production leaves it unset. */
@@ -232,6 +239,7 @@ export async function runAllBusinesses(
         const result = await pass(businessId, {
           runtime,
           ...(options.now !== undefined ? { now: options.now } : {}),
+          ...(options.researchRunner !== undefined ? { researchRunner: options.researchRunner } : {}),
         });
         return { ok: true as const, result, warnings: runtime.warnings };
       } finally {

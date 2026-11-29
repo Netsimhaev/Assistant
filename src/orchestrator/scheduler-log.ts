@@ -289,6 +289,10 @@ export function logErrored(result: SchedulerPassResult, businessId: string | nul
         result.ledger.errored.map((e) => `${e.itemId}: ${e.error}`).join('; '),
     );
   }
+  // Web research (`src/web/runner.ts`): the sweep/start threw.
+  if (result.webResearchError !== null) {
+    console.error(`web research stage failed: ${result.webResearchError}`);
+  }
   // Document cards returned after a failed delivery (`production/card.ts`).
   if (result.deliveriesReraisedError !== null) {
     console.error(`document card re-raise failed: ${result.deliveriesReraisedError}`);

@@ -267,6 +267,53 @@ describe('what runWebResearcher hands the SDK', () => {
     expect(prompt).toContain('6');
   });
 
+  it('a binding that lends connections takes a fresh one for each gate decision', async () => {
+    const { tools } = fakeTools();
+    const { db: _held, ...rest } = binding;
+    let lent = 0;
+    const o = buildWebResearcherOptions(
+      {
+        question: 'q',
+        constraints: null,
+        maxSites: 3,
+        tools,
+        binding: {
+          ...rest,
+          withDb: async (fn) => {
+            lent += 1;
+            return fn({ businessId: 'test-business', inTransaction: false } as unknown as BusinessDb);
+          },
+        },
+        signal: new AbortController().signal,
+      },
+      buildResearchMcpServer(tools),
+    );
+    const hook = o.hooks?.PreToolUse?.[0]?.hooks[0];
+    // An unmapped tool is denied before the gate runs a query — the stub db is never queried.
+    const first = await hook!({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: {} } as never, undefined, { signal: new AbortController().signal });
+    await hook!({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: {} } as never, undefined, { signal: new AbortController().signal });
+    expect(JSON.stringify(first)).toContain('deny');
+    expect(lent).toBe(2);
+  });
+
+  it('a lending binding must have documentRoot null', () => {
+    const { tools } = fakeTools();
+    const { db: _held, ...rest } = binding;
+    expect(() =>
+      buildWebResearcherOptions(
+        {
+          question: 'q',
+          constraints: null,
+          maxSites: 3,
+          tools,
+          binding: { ...rest, documentRoot: '/somewhere', withDb: async (fn) => fn({} as BusinessDb) },
+          signal: new AbortController().signal,
+        },
+        buildResearchMcpServer(tools),
+      ),
+    ).toThrow(/documentRoot null/);
+  });
+
   it('runWebResearcher refuses under test before anything runs', async () => {
     const { tools, calls } = fakeTools();
     await expect(

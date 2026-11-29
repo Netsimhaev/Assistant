@@ -24,11 +24,10 @@ import { closeCliPools, runForBusiness } from '../cli/business-arg.js';
 import { buildServerRuntime } from '../orchestrator/runtime.js';
 import { startEgressProxy } from '../web/egress-proxy.js';
 import { localChromiumHost } from '../web/local-chromium-host.js';
+import { WEB_RESEARCH_TIMEOUT_MS } from '../web/run-one.js';
 import type { GateHookBinding } from './gate-hook.js';
 import { ResearchToolRefusal, WEB_RESEARCH_MAX_PAGES, runWebResearcher, type ResearchTools } from './web-researcher.js';
 
-/** The overall bound of a run (spec §6.2). */
-const WEB_RESEARCH_TIMEOUT_MS = 600_000;
 
 async function main(db: BusinessDb, args: string[]): Promise<number> {
   const question = args.join(' ').trim();

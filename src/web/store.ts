@@ -180,9 +180,10 @@ export async function saveFindings(
 
 export async function insertScreenshot(
   db: BusinessDb,
-  input: { runId: string; url: string; title: string; storedPath: string; sha256: string },
+  input: { runId: string; url: string; title: string; storedPath: string; sha256: string; shotId?: string },
 ): Promise<string> {
-  const shotId = ulid();
+  // The runner picks the id first: the file is named after it before the row exists.
+  const shotId = input.shotId ?? ulid();
   await db.query(
     `INSERT INTO web_screenshots (business_id, shot_id, run_id, url, title, stored_path, sha256)
      VALUES ($1, $2, $3, $4, $5, $6, $7)`,
@@ -233,4 +234,76 @@ export async function staleRuns(db: BusinessDb): Promise<ResearchRun[]> {
     [db.businessId],
   );
   return rows.map(toRun);
+}
+
+/** Queued runs of this business, oldest first. */
+export async function queuedRuns(db: BusinessDb, limit: number): Promise<ResearchRun[]> {
+  const { rows } = await db.query<RunRow>(
+    `SELECT ${COLUMNS} FROM web_research_runs
+      WHERE business_id = $1 AND state = 'queued'
+      ORDER BY created_at, run_id
+      LIMIT $2`,
+    [db.businessId, limit],
+  );
+  return rows.map(toRun);
+}
+
+/** Pages landed on — written when the run ends. */
+export async function recordPages(db: BusinessDb, runId: string, pages: number): Promise<void> {
+  await db.query(`UPDATE web_research_runs SET pages = $3 WHERE business_id = $1 AND run_id = $2`, [
+    db.businessId,
+    runId,
+    pages,
+  ]);
+}
+
+/**
+ * The claim on delivering a finished run: stamps `delivered_at` once, BEFORE
+ * anything is sent (the `action_updates` order — record first, then send). A
+ * second deliverer — a sweep racing the runner, or a repeat call — gets
+ * `false` and sends nothing. A crash between the claim and the sends loses
+ * the message; it is never sent twice.
+ */
+export async function claimDelivery(db: BusinessDb, runId: string): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `UPDATE web_research_runs SET delivered_at = now()
+      WHERE business_id = $1 AND run_id = $2 AND delivered_at IS NULL
+        AND state IN ('done', 'interrupted', 'failed')`,
+    [db.businessId, runId],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+/** One stored screenshot row, for delivery. */
+export interface StoredShot {
+  shotId: string;
+  runId: string;
+  url: string;
+  title: string;
+  storedPath: string;
+  sha256: string;
+}
+
+/** The named shots of one run, in the order asked for; a shot of another run is never returned. */
+export async function loadShots(db: BusinessDb, runId: string, shotIds: readonly string[]): Promise<StoredShot[]> {
+  if (shotIds.length === 0) return [];
+  const { rows } = await db.query<{
+    shot_id: string;
+    run_id: string;
+    url: string;
+    title: string;
+    stored_path: string;
+    sha256: string;
+  }>(
+    `SELECT shot_id, run_id, url, title, stored_path, sha256 FROM web_screenshots
+      WHERE business_id = $1 AND run_id = $2 AND shot_id = ANY($3::text[])`,
+    [db.businessId, runId, [...shotIds]],
+  );
+  const byId = new Map(rows.map((r) => [r.shot_id, r]));
+  return shotIds.flatMap((id) => {
+    const r = byId.get(id);
+    return r === undefined
+      ? []
+      : [{ shotId: r.shot_id, runId: r.run_id, url: r.url, title: r.title, storedPath: r.stored_path, sha256: r.sha256 }];
+  });
 }

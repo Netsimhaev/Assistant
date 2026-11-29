@@ -21,6 +21,10 @@ import { closePlatformPool } from '../db/platform-pool.js';
 import { startScheduler } from './scheduler.js';
 import { logErrored, logTenantPass } from './scheduler-log.js';
 import { buildServerRuntime } from './runtime.js';
+import { runWebResearcher } from '../sdk/web-researcher.js';
+import { startEgressProxy } from '../web/egress-proxy.js';
+import { localChromiumHost } from '../web/local-chromium-host.js';
+import { createResearchRunner } from '../web/runner.js';
 import {
   SCHEDULER_BUSINESS_DEADLINE_MS,
   SCHEDULER_INTERVAL_MS,
@@ -49,6 +53,18 @@ console.log(
 const server = await buildServerRuntime();
 for (const warning of server.warnings) console.warn(`warning: ${warning}`);
 
+// One research runner per process (isolated browser, spec §10.2): passes
+// only start and sweep runs; the runs live here, outside every pass and its
+// deadline, at most two at a time across all businesses. The search key was
+// resolved once in `buildServerRuntime`; a new key takes effect on restart.
+const researchRunner = createResearchRunner({
+  host: localChromiumHost,
+  search: server.webSearch,
+  researcher: runWebResearcher,
+  proxy: () => startEgressProxy(),
+  dashboardBaseUrl: server.dashboardBaseUrl,
+});
+
 // Kept across intervals: who still has a pass in the air, and where the
 // previous interval stopped when its budget ran out.
 const state: TenantLoopState = { inFlight: new Set(), resumeFrom: null };
@@ -68,6 +84,7 @@ const handle = startScheduler({
       perBusinessDeadlineMs,
       state,
       budgetMs: intervalMs,
+      researchRunner,
       onPass: (businessId, result, warnings) => {
         for (const warning of warnings) {
           const key = `${businessId}\u0000${warning}`;
@@ -95,6 +112,11 @@ const shutdown = async (signal: string): Promise<void> => {
   shuttingDown = true;
   console.log(`\n${signal} — finishing the current interval, then stopping`);
   await handle.stop();
+  // Runs in flight get a minute to finish (and deliver) before the pools
+  // close. A run still going after that is cut off with the process; its
+  // lease runs out and the next scheduler sweeps it as interrupted and tells
+  // the owner — never resumed from the middle (spec §10.2).
+  await Promise.race([researchRunner.drain(), new Promise((resolve) => setTimeout(resolve, 60_000).unref())]);
   await closePool();
   await closePlatformPool();
   process.exit(0);
