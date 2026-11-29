@@ -24,7 +24,7 @@ import { resetDatabase, testDb, TEST_BUSINESS } from '../test/db.js';
 import { buildCharter } from '../test/fixtures.js';
 import type { BossMessenger } from '../whatsapp/messenger.js';
 import type { BrowserHost, BrowserSession, PageSnapshot } from './browser-host.js';
-import { INTERRUPTED_HE } from './deliver.js';
+import { INTERRUPTED_EMPTY_HE, INTERRUPTED_HE, INTERRUPTED_SHOTS_HE } from './deliver.js';
 import type { EgressProxy } from './egress-proxy.js';
 import { createResearchRunner, SIGNATURE_LOST_HE, type ResearchDelivery } from './runner.js';
 import type { SearchProvider } from './search.js';
@@ -337,6 +337,75 @@ describe('research runner', () => {
     expect(row.state).toBe('interrupted');
     expect(row.findings?.items).toEqual([]);
     expect(sent.texts).toHaveLength(1);
+    // No agent answer and no screenshot: no misleading empty list (R5).
+    expect(sent.texts[0]!.split('\n')[0]).toBe(INTERRUPTED_EMPTY_HE);
+  });
+
+  it('a hard-aborted run that took screenshots sends the pages it captured (R5)', async () => {
+    const runId = await seedRun();
+    const sent: Sent = { texts: [], files: 0 };
+    const r = runner(
+      async ({ tools, signal }) => {
+        await tools.navigate(PAGE);
+        await tools.screenshot();
+        await w((db) => trip(db, 'all', 'test', 'עצירה'));
+        await tools.snapshot().catch(() => undefined);
+        await new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('aborted'))));
+        return { raw: '', costUsd: null };
+      },
+      { stopGraceMs: 50 },
+    );
+    await r.startQueued(TEST_BUSINESS, delivery(sent));
+    await r.drain();
+    expect((await runRow(runId)).state).toBe('interrupted');
+    expect(sent.texts[0]!.split('\n')[0]).toBe(INTERRUPTED_SHOTS_HE);
+    expect(sent.texts[0]).toContain(PAGE);
+    expect(sent.files).toBe(1);
+  });
+
+  it('stopAll soft-stops a run in flight: it ends interrupted with its own findings', async () => {
+    const runId = await seedRun();
+    const sent: Sent = { texts: [], files: 0 };
+    let navigated!: () => void;
+    const ready = new Promise<void>((resolve) => (navigated = resolve));
+    const r = runner(async ({ tools }) => {
+      await tools.navigate(PAGE);
+      navigated();
+      // Keep browsing until a tool refuses — the stop.
+      for (;;) {
+        try {
+          await tools.snapshot();
+        } catch {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      return { raw: findingsJson(), costUsd: null };
+    });
+    await r.startQueued(TEST_BUSINESS, delivery(sent));
+    await ready;
+    r.stopAll('shutdown');
+    await r.drain();
+    const row = await runRow(runId);
+    expect(row.state).toBe('interrupted');
+    expect(row.findings?.items).toHaveLength(1);
+    expect(sent.texts[0]!.split('\n')[0]).toBe(INTERRUPTED_HE);
+  });
+
+  it('a human bridge that never answers resolves timeout after the human wait', async () => {
+    await seedRun();
+    const outcomes: string[] = [];
+    const r = runner(
+      async ({ tools }) => {
+        await tools.navigate(PAGE);
+        outcomes.push(await tools.requestHuman('captcha'));
+        return { raw: '{"items":[],"blocked":[]}', costUsd: null };
+      },
+      { humanBridge: () => new Promise(() => undefined), humanWaitMs: 50 },
+    );
+    await r.startQueued(TEST_BUSINESS, delivery({ texts: [], files: 0 }));
+    await r.drain();
+    expect(outcomes).toEqual(['timeout']);
   });
 
   it('stale lease becomes interrupted and is delivered once (Review Focus 3)', async () => {
@@ -351,7 +420,7 @@ describe('research runner', () => {
     expect(row.state).toBe('interrupted');
     expect(row.delivered_at).not.toBeNull();
     expect(sent.texts).toHaveLength(1);
-    expect(sent.texts[0]!.split('\n')[0]).toBe(INTERRUPTED_HE);
+    expect(sent.texts[0]!.split('\n')[0]).toBe(INTERRUPTED_EMPTY_HE);
   });
 
   it('a run whose lease was taken over mid-run is not saved or delivered by the worker that lost it', async () => {

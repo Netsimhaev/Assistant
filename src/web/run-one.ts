@@ -55,7 +55,7 @@ import { webShotDir } from '../tenancy/paths.js';
 import { capFor, loadRuntimeSettings } from '../tenancy/runtime-settings.js';
 import type { BossMessenger } from '../whatsapp/messenger.js';
 import type { BrowserHost, BrowserSession, PageSnapshot } from './browser-host.js';
-import { deliverResearch, INTERRUPTED_HE, NO_FINDINGS } from './deliver.js';
+import { deliverResearch, NO_FINDINGS } from './deliver.js';
 import type { EgressProxy } from './egress-proxy.js';
 import { verifyFindings, type VerifiedFindings } from './findings.js';
 import { topShots } from './render.js';
@@ -76,11 +76,15 @@ import {
 export const WEB_RESEARCH_TIMEOUT_MS = 600_000;
 /** How often a running run renews its lease (stale after `LEASE_SECONDS`, 90 s). */
 export const WEB_RESEARCH_HEARTBEAT_MS = 30_000;
+/** The longest the run waits for the owner to solve a CAPTCHA (spec §6.7). */
+export const WEB_HUMAN_WAIT_MS = 300_000;
 /** After a stop, how long the agent has to return its findings before it is aborted. */
 export const WEB_RESEARCH_STOP_GRACE_MS = 60_000;
 
 /** The browser connection is no longer signed and live (at start, or mid-run). */
 export const SIGNATURE_LOST_HE = 'הדפדפן נותק';
+/** The stored reason of an interrupted run; what the owner reads is chosen at delivery (ruling R5). */
+export const INTERRUPTED_REASON_HE = 'המחקר נקטע';
 export const BROWSER_FAILED_HE = 'הדפדפן לא נפתח';
 export const UNREADABLE_HE = 'לא הצלחתי לקרוא את הממצאים שהסוכנת החזירה';
 export const RESEARCH_ERROR_HE = 'המחקר נעצר בגלל תקלה';
@@ -119,6 +123,18 @@ export interface RunOneDeps {
   timeoutMs: number;
   heartbeatMs: number;
   stopGraceMs: number;
+  /** How long a human may take before `request_human` answers 'timeout' (`WEB_HUMAN_WAIT_MS`). */
+  humanWaitMs: number;
+}
+
+/**
+ * The runner's handle on a run in flight: `stop` is set once the run can be
+ * stopped; a stop asked for before then is remembered in `requested` and
+ * applied as soon as it can be.
+ */
+export interface RunControl {
+  requested: string | null;
+  stop: ((why: string) => void) | null;
 }
 
 async function finish(
@@ -136,13 +152,12 @@ async function finish(
   // Someone else ended it (a sweep after a lost lease): theirs to deliver.
   if (!saved) return;
   const final: ResearchRun = { ...run, state: outcome.state, reason: outcome.reason };
-  await withBusiness(businessId, (db) =>
-    deliverResearch(db, final, outcome.findings, {
-      messenger: delivery.messenger,
-      notify: delivery.sendAlert !== undefined ? { sendAlert: delivery.sendAlert } : null,
-      dashboardBaseUrl: deps.dashboardBaseUrl,
-    }),
-  );
+  // A scope, not a held connection: no connection is held across the sends.
+  await deliverResearch((fn) => withBusiness(businessId, fn), final, outcome.findings, {
+    messenger: delivery.messenger,
+    notify: delivery.sendAlert !== undefined ? { sendAlert: delivery.sendAlert } : null,
+    dashboardBaseUrl: deps.dashboardBaseUrl,
+  });
   if (run.sendScreenshotTo !== null && outcome.state !== 'failed') {
     const shotId = topShots(outcome.findings, 1)[0];
     if (shotId !== undefined) {
@@ -160,6 +175,7 @@ export async function runOne(
   businessId: string,
   run: ResearchRun,
   delivery: ResearchDelivery,
+  control: RunControl = { requested: null, stop: null },
 ): Promise<void> {
   const start = await withBusiness(businessId, async (db) => {
     if (!(await webSigned(db))) return null;
@@ -204,6 +220,8 @@ export async function runOne(
     graceTimer = setTimeout(() => controller.abort(), deps.stopGraceMs);
   };
   const timer = new PausableTimer(deps.timeoutMs, () => stop('timeout'));
+  control.stop = stop;
+  if (control.requested !== null) stop(control.requested);
 
   const beat = setInterval(() => {
     void withBusiness(businessId, (db) => heartbeat(db, run.runId, deps.leaseOwner))
@@ -314,9 +332,17 @@ export async function runOne(
       await guard();
       timer.pause();
       let outcome: 'solved' | 'skipped' | 'timeout';
+      // Raced against the human wait: a bridge that never answers cannot hold the run.
+      let waitTimer: ReturnType<typeof setTimeout> | undefined;
       try {
-        outcome = await deps.humanBridge({ businessId, run, session: browser, reason, signal: controller.signal });
+        outcome = await Promise.race([
+          deps.humanBridge({ businessId, run, session: browser, reason, signal: controller.signal }),
+          new Promise<'timeout'>((resolve) => {
+            waitTimer = setTimeout(() => resolve('timeout'), deps.humanWaitMs);
+          }),
+        ]);
       } finally {
+        if (waitTimer !== undefined) clearTimeout(waitTimer);
         timer.start();
       }
       if (outcome !== 'solved' && lastUrl !== null) {
@@ -366,7 +392,7 @@ export async function runOne(
     await finish(deps, businessId, run, delivery, {
       findings: readable ?? NO_FINDINGS,
       state: 'interrupted',
-      reason: INTERRUPTED_HE,
+      reason: INTERRUPTED_REASON_HE,
       pages,
     });
   } else if (readable !== null) {

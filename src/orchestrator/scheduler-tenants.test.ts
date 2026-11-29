@@ -464,6 +464,7 @@ describe('the research runner in the pass', () => {
         return 2;
       },
       active: () => 0,
+      stopAll: () => undefined,
       drain: async () => undefined,
     };
   }
@@ -500,18 +501,20 @@ describe('the research runner in the pass', () => {
     expect(results[0]!.webResearchError).toBeNull();
   });
 
-  it('a runner that throws is isolated: the pass completes and says why', async () => {
+  it('a sweep that throws is isolated: starting still runs, the pass completes and says why', async () => {
     await registerBusiness(A);
+    const calls: string[] = [];
     const results: SchedulerPassResult[] = [];
     const report = await runAllBusinesses(SERVER, {
       perBusinessDeadlineMs: 60_000,
       state: freshState(),
-      researchRunner: fakeRunner([], true),
+      researchRunner: fakeRunner(calls, true),
       onPass: (_id, result) => results.push(result),
     });
     expect(report.ran).toEqual([A]);
-    expect(results[0]!.webResearch).toBeNull();
-    expect(results[0]!.webResearchError).toBe('db down');
+    expect(calls).toEqual([`sweep:${A}`, `start:${A}`]);
+    expect(results[0]!.webResearch).toEqual({ swept: 0, started: 2 });
+    expect(results[0]!.webResearchError).toBe('sweep: db down');
   });
 
   it('no runner: the stage does not run, and the result says so with null', async () => {

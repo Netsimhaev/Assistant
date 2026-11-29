@@ -307,3 +307,22 @@ export async function loadShots(db: BusinessDb, runId: string, shotIds: readonly
       : [{ shotId: r.shot_id, runId: r.run_id, url: r.url, title: r.title, storedPath: r.stored_path, sha256: r.sha256 }];
   });
 }
+
+/** The first `limit` shots one run took, in the order taken — for a run that died before it could say which mattered. */
+export async function runShots(db: BusinessDb, runId: string, limit: number): Promise<StoredShot[]> {
+  const { rows } = await db.query<{
+    shot_id: string;
+    run_id: string;
+    url: string;
+    title: string;
+    stored_path: string;
+    sha256: string;
+  }>(
+    `SELECT shot_id, run_id, url, title, stored_path, sha256 FROM web_screenshots
+      WHERE business_id = $1 AND run_id = $2
+      ORDER BY created_at, shot_id
+      LIMIT $3`,
+    [db.businessId, runId, limit],
+  );
+  return rows.map((r) => ({ shotId: r.shot_id, runId: r.run_id, url: r.url, title: r.title, storedPath: r.stored_path, sha256: r.sha256 }));
+}

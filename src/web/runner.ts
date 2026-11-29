@@ -25,16 +25,19 @@ import { ulid } from 'ulid';
 import { withBusiness } from '../db/pool.js';
 import type { runWebResearcher } from '../sdk/web-researcher.js';
 import type { BrowserHost } from './browser-host.js';
-import { deliverResearch, INTERRUPTED_HE, NO_FINDINGS } from './deliver.js';
+import { deliverResearch, NO_FINDINGS } from './deliver.js';
 import type { EgressProxy } from './egress-proxy.js';
 import {
+  INTERRUPTED_REASON_HE,
   runOne,
   SKIP_HUMAN,
+  WEB_HUMAN_WAIT_MS,
   WEB_RESEARCH_HEARTBEAT_MS,
   WEB_RESEARCH_STOP_GRACE_MS,
   WEB_RESEARCH_TIMEOUT_MS,
   type HumanBridge,
   type ResearchDelivery,
+  type RunControl,
 } from './run-one.js';
 import type { SearchProvider } from './search.js';
 import { claimRun, queuedRuns, saveFindings, staleRuns, type ResearchRun } from './store.js';
@@ -63,6 +66,7 @@ export interface ResearchRunnerDeps {
   timeoutMs?: number;
   heartbeatMs?: number;
   stopGraceMs?: number;
+  humanWaitMs?: number;
 }
 
 export interface ResearchRunner {
@@ -71,6 +75,12 @@ export interface ResearchRunner {
   /** Ends this business's runs whose lease ran out, and delivers each once. Returns how many it ended. */
   sweepStale(businessId: string, delivery?: ResearchDelivery): Promise<number>;
   active(): number;
+  /**
+   * Soft-stops every run in flight (shutdown): each refuses its next tool,
+   * the agent returns what it has, and the run ends `interrupted` with its
+   * own findings. Call `drain()` after it.
+   */
+  stopAll(reason: string): void;
   drain(): Promise<void>;
 }
 
@@ -78,7 +88,7 @@ export function createResearchRunner(deps: ResearchRunnerDeps): ResearchRunner {
   const concurrency = deps.concurrency ?? WEB_RESEARCH_CONCURRENCY;
   const leaseOwner = `${hostname()}:${process.pid}:${ulid()}`;
   const dashboardBaseUrl = deps.dashboardBaseUrl ?? '';
-  const running = new Map<string, Promise<void>>();
+  const running = new Map<string, { work: Promise<void>; control: RunControl }>();
   let reserved = 0;
 
   const runDeps = {
@@ -93,6 +103,7 @@ export function createResearchRunner(deps: ResearchRunnerDeps): ResearchRunner {
     timeoutMs: deps.timeoutMs ?? WEB_RESEARCH_TIMEOUT_MS,
     heartbeatMs: deps.heartbeatMs ?? WEB_RESEARCH_HEARTBEAT_MS,
     stopGraceMs: deps.stopGraceMs ?? WEB_RESEARCH_STOP_GRACE_MS,
+    humanWaitMs: deps.humanWaitMs ?? WEB_HUMAN_WAIT_MS,
   };
 
   const free = (): number => concurrency - running.size - reserved;
@@ -113,7 +124,8 @@ export function createResearchRunner(deps: ResearchRunnerDeps): ResearchRunner {
         }
         if (claimed === null) continue;
         const run = claimed;
-        const work = runOne(runDeps, businessId, run, delivery)
+        const control: RunControl = { requested: null, stop: null };
+        const work = runOne(runDeps, businessId, run, delivery, control)
           .catch((error: unknown) => {
             // The heartbeat stops with the run; a sweep ends the row after its lease.
             console.error(`[${businessId}] web research run failed`, error instanceof Error ? error.message : error);
@@ -121,7 +133,7 @@ export function createResearchRunner(deps: ResearchRunnerDeps): ResearchRunner {
           .finally(() => {
             running.delete(run.runId);
           });
-        running.set(run.runId, work);
+        running.set(run.runId, { work, control });
         started += 1;
       }
       return started;
@@ -132,27 +144,43 @@ export function createResearchRunner(deps: ResearchRunnerDeps): ResearchRunner {
       let ended = 0;
       for (const run of stale) {
         if (running.has(run.runId)) continue;
-        const won = await withBusiness(businessId, (db) =>
-          saveFindings(db, run.runId, NO_FINDINGS as unknown as Record<string, unknown>, 'interrupted', INTERRUPTED_HE),
-        );
-        if (!won) continue;
-        ended += 1;
-        await withBusiness(businessId, (db) =>
-          deliverResearch(db, { ...run, state: 'interrupted', reason: INTERRUPTED_HE }, NO_FINDINGS, {
-            messenger: delivery.messenger,
-            notify: delivery.sendAlert !== undefined ? { sendAlert: delivery.sendAlert } : null,
-            dashboardBaseUrl,
-          }),
-        );
+        // One run at a time, each caught: one failure must not leave the rest unswept.
+        try {
+          const won = await withBusiness(businessId, (db) =>
+            saveFindings(db, run.runId, NO_FINDINGS as unknown as Record<string, unknown>, 'interrupted', INTERRUPTED_REASON_HE),
+          );
+          if (!won) continue;
+          ended += 1;
+          // A scope, not a held connection: no connection is held across the sends.
+          await deliverResearch(
+            (fn) => withBusiness(businessId, fn),
+            { ...run, state: 'interrupted', reason: INTERRUPTED_REASON_HE },
+            NO_FINDINGS,
+            {
+              messenger: delivery.messenger,
+              notify: delivery.sendAlert !== undefined ? { sendAlert: delivery.sendAlert } : null,
+              dashboardBaseUrl,
+            },
+          );
+        } catch (error) {
+          console.error(`[${businessId}] web research sweep of a run failed`, error instanceof Error ? error.message : error);
+        }
       }
       return ended;
     },
 
     active: () => running.size,
 
+    stopAll(reason) {
+      for (const { control } of running.values()) {
+        if (control.stop !== null) control.stop(reason);
+        else control.requested = reason;
+      }
+    },
+
     async drain() {
       while (running.size > 0) {
-        await Promise.allSettled([...running.values()]);
+        await Promise.allSettled([...running.values()].map((r) => r.work));
       }
     },
   };

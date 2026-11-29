@@ -112,11 +112,13 @@ const shutdown = async (signal: string): Promise<void> => {
   shuttingDown = true;
   console.log(`\n${signal} — finishing the current interval, then stopping`);
   await handle.stop();
-  // Runs in flight get a minute to finish (and deliver) before the pools
-  // close. A run still going after that is cut off with the process; its
-  // lease runs out and the next scheduler sweeps it as interrupted and tells
-  // the owner — never resumed from the middle (spec §10.2).
-  await Promise.race([researchRunner.drain(), new Promise((resolve) => setTimeout(resolve, 60_000).unref())]);
+  // Runs in flight are soft-stopped — each agent returns what it has and the
+  // run ends interrupted with its own findings — and get 30 s to save and
+  // deliver before the pools close. A run still going after that is cut off
+  // with the process; its lease runs out and the next scheduler sweeps it as
+  // interrupted and tells the owner — never resumed from the middle (§10.2).
+  researchRunner.stopAll('shutdown');
+  await Promise.race([researchRunner.drain(), new Promise((resolve) => setTimeout(resolve, 30_000).unref())]);
   await closePool();
   await closePlatformPool();
   process.exit(0);

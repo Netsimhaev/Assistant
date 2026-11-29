@@ -863,9 +863,10 @@ export interface SchedulerPassResult {
   /**
    * Web research (isolated browser): the runs this pass swept (stale lease →
    * `interrupted`, delivered once) and the queued runs it started in the
-   * process's runner. `null` = did not run — no runner was handed in, or it
-   * threw (`webResearchError` then says why). The runs themselves are not
-   * in the pass: they live in the runner, outside its deadline.
+   * process's runner. `null` = did not run — no runner was handed in, or both
+   * halves threw. A half that threw counts 0 and `webResearchError` says
+   * which. The runs themselves are not in the pass: they live in the runner,
+   * outside its deadline.
    */
   webResearch: { swept: number; started: number } | null;
   webResearchError: string | null;
@@ -1349,13 +1350,22 @@ export async function schedulerPass(
       messenger: whatsappMessenger,
       ...(runtime.notify?.sendAlert !== undefined ? { sendAlert: runtime.notify.sendAlert } : {}),
     };
+    // Two tries, not one: a sweep that fails must never skip the starting.
+    const errors: string[] = [];
+    let swept: number | null = null;
+    let started: number | null = null;
     try {
-      const swept = await runner.sweepStale(businessId, delivery);
-      const started = await runner.startQueued(businessId, delivery);
-      webResearch = { swept, started };
+      swept = await runner.sweepStale(businessId, delivery);
     } catch (err) {
-      webResearchError = err instanceof Error ? err.message : String(err);
+      errors.push(`sweep: ${err instanceof Error ? err.message : String(err)}`);
     }
+    try {
+      started = await runner.startQueued(businessId, delivery);
+    } catch (err) {
+      errors.push(`start: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    webResearch = swept === null && started === null ? null : { swept: swept ?? 0, started: started ?? 0 };
+    webResearchError = errors.length === 0 ? null : errors.join('; ');
   }
 
   // Right after the plans (spec §5.5): a production `doc.produce` queued

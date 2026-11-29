@@ -6,16 +6,32 @@
  * email + screen); there is no setting of its own. The screen is the
  * dashboard's `/research` (Task 13) and needs no send.
  *
+ * **Three phases, and no connection is held across a send** (R15,
+ * hold-and-wait): (1) one connection claims the delivery, reads the settings
+ * and the screenshot rows, and is released; (2) the sends run with no
+ * connection held — the messenger's `recordAttempt` takes a connection of its
+ * own, and holding ours meanwhile is the pattern that drains a pool under
+ * load; (3) a fresh connection writes the audit row. Hence a `withDb` scope,
+ * not a `db`.
+ *
  * **Claim first, then send.** `claimDelivery` stamps `delivered_at` before a
  * byte goes out, so a sweep racing the runner, or a repeat call, sends
  * nothing (Review Focus 3: delivered once). The cost, the same one
  * `action_updates` accepts: a crash between the claim and the sends loses the
  * message — never a second send.
  *
- * **Never throws past the claim.** Each send is raced against `withDeadline`
- * and caught on its own, so a dead relay costs neither the other channel nor
- * the caller. What happened on each channel is written to one `audit_log` row
- * (states only — never the question or a finding) and returned.
+ * **Never throws.** A claim that throws is logged and nothing is sent; each
+ * send is raced against `withDeadline` and caught on its own; what happened
+ * on each channel is written to one `audit_log` row (states only — never the
+ * question or a finding) and returned.
+ *
+ * **What an interrupted run says depends on what it has (ruling R5).** A run
+ * stopped softly returns the agent's own findings and says "these are the
+ * findings so far". A run that died with no agent answer (crash, sweep, hard
+ * abort) has no verified items — a list would be empty and misleading — so it
+ * sends the pages it managed to capture (its screenshot rows: title + url, up
+ * to three attached), or, with none, one sentence saying it stopped before
+ * anything was gathered. A `done` run with nothing found says so.
  *
  * **The sent text carries the run's id** (`מזהה עדכון: <runId>`). Both seams
  * derive their idempotency key from the content, and two runs with the same
@@ -23,9 +39,8 @@
  * would drop the second while `sendAlert` reports `ok` (CLAUDE.md, the
  * `action-updates.ts` docblock).
  *
- * Every value from a page was cleaned by `verifyFindings` and is cleaned
- * again by `renderResearchWhatsApp`; the question and the reason pass
- * `stripBidiControls` + `toOneLine` here.
+ * Every value from a page passes `stripBidiControls` + `toOneLine` before it
+ * reaches the text.
  */
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -34,23 +49,32 @@ import { appendAudit } from '../audit/log.js';
 import { activeCharterVersion } from '../charter/store.js';
 import { config } from '../config.js';
 import type { BusinessDb } from '../db/pool.js';
-import { loadActionUpdateSettings } from '../governance/action-update-settings.js';
+import { loadActionUpdateSettings, type ActionUpdateSettings } from '../governance/action-update-settings.js';
 import { NOTIFY_TIMEOUT_MS, withDeadline } from '../governance/notify.js';
 import { stripBidiControls, toOneLine } from '../util/bidi.js';
 import { canonicalHash } from '../util/canonical.js';
 import type { BossMessenger } from '../whatsapp/messenger.js';
 import type { VerifiedFindings } from './findings.js';
 import { renderResearchWhatsApp, topShots } from './render.js';
-import { claimDelivery, loadShots, type ResearchRun } from './store.js';
+import { claimDelivery, loadShots, runShots, type ResearchRun, type StoredShot } from './store.js';
 
 /** At most this many screenshots go out on WhatsApp (spec §6.6). */
 export const MAX_WHATSAPP_SHOTS = 3;
 
-/** The line the owner reads first on a run that stopped before it finished. */
+/** A soft-stopped run that returned verified items. */
 export const INTERRUPTED_HE = 'המחקר נקטע — אלה הממצאים עד עכשיו';
+/** An interrupted run with no items but some captured pages. */
+export const INTERRUPTED_SHOTS_HE = 'המחקר נקטע — אלה הדפים שהספקתי לצלם';
+/** An interrupted run with nothing at all. */
+export const INTERRUPTED_EMPTY_HE = 'המחקר נקטע לפני שנאספו ממצאים';
+/** A finished run that found nothing. */
+export const NO_RESULTS_HE = 'לא נמצאו תוצאות';
 export const FAILED_HE = 'המחקר באינטרנט לא הצליח';
 
 export type ChannelState = 'sent' | 'failed' | 'skipped_not_connected';
+
+/** Lends a fresh connection for one phase and takes it back. */
+export type WithDb = <T>(fn: (db: BusinessDb) => Promise<T>) => Promise<T>;
 
 export interface DeliverDeps {
   messenger: BossMessenger | null;
@@ -80,8 +104,18 @@ function researchLink(base: string): string {
   return `${base.replace(/\/+$/, '')}/research`;
 }
 
-/** The owner-facing text, without the id line. */
-export function renderDelivery(run: ResearchRun, findings: VerifiedFindings, link: string): string {
+/** Interrupted with no verified items: the captured pages stand in for findings. */
+function pagesInsteadOfFindings(run: ResearchRun, findings: VerifiedFindings): boolean {
+  return run.state === 'interrupted' && findings.items.length === 0;
+}
+
+/** The owner-facing text, without the id line. `shots` matter only for an interrupted run with no items. */
+export function renderDelivery(
+  run: ResearchRun,
+  findings: VerifiedFindings,
+  link: string,
+  shots: readonly Pick<StoredShot, 'title' | 'url'>[] = [],
+): string {
   if (run.state === 'failed') {
     const lines = [`${FAILED_HE}: ${clean(run.question)}`];
     const reason = run.reason === null ? '' : clean(run.reason);
@@ -89,8 +123,22 @@ export function renderDelivery(run: ResearchRun, findings: VerifiedFindings, lin
     lines.push(clean(link));
     return lines.join('\n');
   }
+  if (pagesInsteadOfFindings(run, findings)) {
+    if (shots.length === 0) return [INTERRUPTED_EMPTY_HE, clean(run.question), clean(link)].join('\n');
+    return [
+      INTERRUPTED_SHOTS_HE,
+      clean(run.question),
+      ...shots.map((s, k) => `${k + 1}. ${clean(s.title)} — ${clean(s.url)}`),
+      clean(link),
+    ].join('\n');
+  }
   const body = renderResearchWhatsApp(findings, run.question, link);
-  return run.state === 'interrupted' ? `${INTERRUPTED_HE}\n${body}` : body;
+  if (run.state === 'interrupted') return `${INTERRUPTED_HE}\n${body}`;
+  if (findings.items.length === 0) {
+    const [head, ...rest] = body.split('\n');
+    return [head, NO_RESULTS_HE, ...rest].join('\n');
+  }
+  return body;
 }
 
 async function send(fn: () => Promise<{ ok: boolean }>, timeoutMs: number): Promise<ChannelState> {
@@ -109,26 +157,56 @@ function shotFile(root: string, businessId: string, storedPath: string): string 
   return full.startsWith(base + sep) ? full : null;
 }
 
+interface Prepared {
+  businessId: string;
+  settings: ActionUpdateSettings;
+  shots: StoredShot[];
+}
+
+/** Phase 1: claim, read the settings and the shot rows — one connection, released on return. */
+async function prepare(withDb: WithDb, run: ResearchRun, findings: VerifiedFindings): Promise<Prepared | null> {
+  return withDb(async (db) => {
+    if (!(await claimDelivery(db, run.runId))) return null;
+    const settings = await loadActionUpdateSettings(db);
+    let shots: StoredShot[] = [];
+    if (run.state !== 'failed') {
+      shots = pagesInsteadOfFindings(run, findings)
+        ? await runShots(db, run.runId, MAX_WHATSAPP_SHOTS)
+        : await loadShots(db, run.runId, topShots(findings, MAX_WHATSAPP_SHOTS));
+    }
+    return { businessId: db.businessId, settings, shots };
+  });
+}
+
 /**
  * Deliver `run` (whose `state`/`reason` are the FINAL ones) with `findings`.
- * Returns `{ delivered: false }` when it was already delivered.
+ * Returns `{ delivered: false }` when it was already delivered, or when the
+ * claim itself could not be made.
  */
 export async function deliverResearch(
-  db: BusinessDb,
+  withDb: WithDb,
   run: ResearchRun,
   findings: VerifiedFindings,
   deps: DeliverDeps,
 ): Promise<DeliverResult> {
-  if (!(await claimDelivery(db, run.runId))) return { delivered: false };
+  let prepared: Prepared | null;
+  try {
+    prepared = await prepare(withDb, run, findings);
+  } catch (error) {
+    console.error('web research delivery claim failed', error instanceof Error ? error.message : error);
+    return { delivered: false };
+  }
+  if (prepared === null) return { delivered: false };
+  const { businessId, settings, shots } = prepared;
   const timeoutMs = deps.timeoutMs ?? NOTIFY_TIMEOUT_MS;
   const root = deps.documentRoot ?? config.documentRoot;
 
+  // Phase 2: the sends. No connection is held from here to the audit row.
   let email: ChannelState | null = null;
   let whatsapp: ChannelState | null = null;
   let shotsSent = 0;
   try {
-    const settings = await loadActionUpdateSettings(db);
-    const text = [renderDelivery(run, findings, researchLink(deps.dashboardBaseUrl)), '', `מזהה עדכון: ${run.runId}`].join(
+    const text = [renderDelivery(run, findings, researchLink(deps.dashboardBaseUrl), shots), '', `מזהה עדכון: ${run.runId}`].join(
       '\n',
     );
     const subject = `${run.state === 'failed' ? FAILED_HE : 'תוצאות חיפוש באינטרנט'}: ${clean(run.question)}`.slice(0, 200);
@@ -145,10 +223,9 @@ export async function deliverResearch(
       } else {
         whatsapp = await send(() => messenger.send({ text, jobId: run.jobId }), timeoutMs);
         const sendFile = messenger.sendFile?.bind(messenger);
-        if (whatsapp === 'sent' && sendFile !== undefined && run.state !== 'failed') {
-          const shots = await loadShots(db, run.runId, topShots(findings, MAX_WHATSAPP_SHOTS));
+        if (whatsapp === 'sent' && sendFile !== undefined) {
           for (const shot of shots) {
-            const path = shotFile(root, db.businessId, shot.storedPath);
+            const path = shotFile(root, businessId, shot.storedPath);
             if (path === null) continue;
             let bytes: Buffer;
             try {
@@ -169,21 +246,23 @@ export async function deliverResearch(
       }
     }
   } catch (error) {
-    // A database error reading settings or shots: the claim stands (never a
-    // second send), and the trail says what was attempted.
+    // The claim stands (never a second send); the trail says what was attempted.
     console.error('web research delivery failed', error instanceof Error ? error.message : error);
   }
 
+  // Phase 3: the record, on a fresh connection.
   try {
-    const charterVersion = (await activeCharterVersion(db)) ?? 'none';
-    await appendAudit(db, {
-      actor: 'ops.web',
-      kind: 'tool_result',
-      charterVersion,
-      provenance: 'open_web',
-      jobId: run.jobId,
-      inputHash: canonicalHash({ runId: run.runId }),
-      reason: `web_research_delivered:${run.state}:email=${email ?? 'none'}:whatsapp=${whatsapp ?? 'none'}:shots=${shotsSent}`,
+    await withDb(async (db) => {
+      const charterVersion = (await activeCharterVersion(db)) ?? 'none';
+      await appendAudit(db, {
+        actor: 'ops.web',
+        kind: 'tool_result',
+        charterVersion,
+        provenance: 'open_web',
+        jobId: run.jobId,
+        inputHash: canonicalHash({ runId: run.runId }),
+        reason: `web_research_delivered:${run.state}:email=${email ?? 'none'}:whatsapp=${whatsapp ?? 'none'}:shots=${shotsSent}`,
+      });
     });
   } catch (error) {
     console.error('web research delivery audit failed', error instanceof Error ? error.message : error);
