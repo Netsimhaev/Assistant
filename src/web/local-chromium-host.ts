@@ -119,6 +119,8 @@ export interface ContextSpec {
   acceptDownloads: false;
   permissions: string[];
   viewport: { width: number; height: number };
+  /** Pinned to 1: the live view's stored frame size (`VIEWPORT`) must equal the JPEG's pixels. */
+  deviceScaleFactor: 1;
   locale: string;
   serviceWorkers: 'block';
   userAgent: string;
@@ -344,6 +346,7 @@ export function createLocalChromiumHost(options: LocalChromiumHostOptions = {}):
           acceptDownloads: false,
           permissions: [],
           viewport: { ...VIEWPORT },
+          deviceScaleFactor: 1,
           locale: 'he-IL',
           serviceWorkers: 'block',
           userAgent: regularUserAgent(engine.version()),

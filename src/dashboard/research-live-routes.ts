@@ -159,7 +159,9 @@ export async function handleResearchLive(
   } else {
     command = { kind: action };
   }
-  await insertLiveCommand(db, runId, command);
+  // The insert itself is conditional on the run still being open: a wait that
+  // ended between the check above and here inserts nothing and is a 404.
+  if (!(await insertLiveCommand(db, runId, command))) return notFound(res);
   if (command.kind === 'done' || command.kind === 'skip') {
     // A real form submit: back to the pending list; the run goes on by itself.
     res.writeHead(303, { Location: '/', ...SECURITY_HEADERS });

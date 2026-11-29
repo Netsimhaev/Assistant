@@ -28,7 +28,7 @@
  * cannot both apply the same click. There is no keyboard relay (part 1).
  */
 import { ulid } from 'ulid';
-import { withBusiness, type BusinessDb } from '../db/pool.js';
+import { transaction, withBusiness, type BusinessDb } from '../db/pool.js';
 import { stripBidiControls, toOneLine } from '../util/bidi.js';
 import { WEB_HUMAN_WAIT_MS, type HumanBridge } from './run-one.js';
 
@@ -53,26 +53,47 @@ export function humanLinkText(site: string | null, dashboardBaseUrl: string, run
   return `האתר ${name} ביקש לוודא שאני לא רובוט — לחץ כאן: ${base}/research/${encodeURIComponent(runId)}/live`;
 }
 
-/** `running → awaiting_human`, `human_until` on the database clock. False when the run is not running. */
-export async function enterAwaitingHuman(db: BusinessDb, runId: string, waitMs: number): Promise<boolean> {
-  const { rowCount } = await db.query(
-    `UPDATE web_research_runs
-        SET state = 'awaiting_human', human_until = now() + make_interval(secs => $3)
-      WHERE business_id = $1 AND run_id = $2 AND state = 'running'`,
-    [db.businessId, runId, waitMs / 1000],
-  );
-  return (rowCount ?? 0) > 0;
-}
-
-/** Deletes the run's live rows and moves it back `awaiting_human → running` (conditional). */
-export async function leaveAwaitingHuman(db: BusinessDb, runId: string): Promise<void> {
+/** Deletes every live row (frame and commands) of the run. */
+export async function clearLiveRows(db: BusinessDb, runId: string): Promise<void> {
   await db.query(`DELETE FROM web_live_frames WHERE business_id = $1 AND run_id = $2`, [db.businessId, runId]);
   await db.query(`DELETE FROM web_live_commands WHERE business_id = $1 AND run_id = $2`, [db.businessId, runId]);
-  await db.query(
-    `UPDATE web_research_runs SET state = 'running', human_until = NULL
-      WHERE business_id = $1 AND run_id = $2 AND state = 'awaiting_human'`,
-    [db.businessId, runId],
-  );
+}
+
+/**
+ * `running → awaiting_human`, `human_until` on the database clock — and, in
+ * the same transaction, any live rows an earlier wait left behind are
+ * deleted, so nothing from that wait can be applied in this one. False (and
+ * nothing deleted) when the run is not running.
+ */
+export async function enterAwaitingHuman(db: BusinessDb, runId: string, waitMs: number): Promise<boolean> {
+  return transaction(db, async (tx) => {
+    const { rowCount } = await tx.query(
+      `UPDATE web_research_runs
+          SET state = 'awaiting_human', human_until = now() + make_interval(secs => $3)
+        WHERE business_id = $1 AND run_id = $2 AND state = 'running'`,
+      [tx.businessId, runId, waitMs / 1000],
+    );
+    if ((rowCount ?? 0) === 0) return false;
+    await clearLiveRows(tx, runId);
+    return true;
+  });
+}
+
+/**
+ * `awaiting_human → running` (conditional) FIRST, then the run's live rows
+ * deleted — one transaction. The state moves first so the dashboard's
+ * conditional insert (which requires `awaiting_human`) can no longer add a
+ * row after the delete.
+ */
+export async function leaveAwaitingHuman(db: BusinessDb, runId: string): Promise<void> {
+  await transaction(db, async (tx) => {
+    await tx.query(
+      `UPDATE web_research_runs SET state = 'running', human_until = NULL
+        WHERE business_id = $1 AND run_id = $2 AND state = 'awaiting_human'`,
+      [tx.businessId, runId],
+    );
+    await clearLiveRows(tx, runId);
+  });
 }
 
 export async function writeLiveFrame(
@@ -89,8 +110,14 @@ export async function writeLiveFrame(
   );
 }
 
-/** Claims every unconsumed command of the run, oldest first. Each is returned to exactly one caller. */
-export async function takeLiveCommands(db: BusinessDb, runId: string): Promise<LiveCommand[]> {
+/**
+ * Claims every unconsumed command of the run's CURRENT wait, oldest first.
+ * Each is returned to exactly one caller. A row created before this wait
+ * started (`human_until − waitMs`, the instant `enterAwaitingHuman` stamped)
+ * is never taken: a click meant for an earlier CAPTCHA is not applied to a
+ * later one.
+ */
+export async function takeLiveCommands(db: BusinessDb, runId: string, waitMs: number): Promise<LiveCommand[]> {
   const { rows } = await db.query<{
     command_id: string;
     kind: string;
@@ -101,8 +128,11 @@ export async function takeLiveCommands(db: BusinessDb, runId: string): Promise<L
   }>(
     `UPDATE web_live_commands SET consumed_at = now()
       WHERE business_id = $1 AND run_id = $2 AND consumed_at IS NULL
+        AND created_at >= (
+          SELECT r.human_until - make_interval(secs => $3) FROM web_research_runs r
+           WHERE r.business_id = $1 AND r.run_id = $2 AND r.state = 'awaiting_human')
       RETURNING command_id, kind, x, y, dy, created_at`,
-    [db.businessId, runId],
+    [db.businessId, runId, waitMs / 1000],
   );
   rows.sort((a, b) => a.created_at.getTime() - b.created_at.getTime() || (a.command_id < b.command_id ? -1 : 1));
   const out: LiveCommand[] = [];
@@ -115,11 +145,19 @@ export async function takeLiveCommands(db: BusinessDb, runId: string): Promise<L
   return out;
 }
 
-/** The dashboard's write: one command. `command_id` is a ULID, so ties on `created_at` keep insertion order. */
-export async function insertLiveCommand(db: BusinessDb, runId: string, command: LiveCommand): Promise<void> {
-  await db.query(
+/**
+ * The dashboard's write: one command — conditional, in the same statement, on
+ * the run being this business's, `awaiting_human` and inside `human_until`.
+ * False when it was not (no check-then-insert window). `command_id` is a
+ * ULID, so ties on `created_at` keep insertion order.
+ */
+export async function insertLiveCommand(db: BusinessDb, runId: string, command: LiveCommand): Promise<boolean> {
+  const { rowCount } = await db.query(
     `INSERT INTO web_live_commands (business_id, command_id, run_id, kind, x, y, dy)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+     SELECT $1, $2, $3, $4, $5::integer, $6::integer, $7::integer
+      WHERE EXISTS (
+        SELECT 1 FROM web_research_runs
+         WHERE business_id = $1 AND run_id = $3 AND state = 'awaiting_human' AND human_until > now())`,
     [
       db.businessId,
       ulid(),
@@ -130,6 +168,7 @@ export async function insertLiveCommand(db: BusinessDb, runId: string, command: 
       command.kind === 'scroll' ? command.dy : null,
     ],
   );
+  return (rowCount ?? 0) > 0;
 }
 
 /**
@@ -170,6 +209,41 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+/** The owner's link may wait this long for the gateway; a hung send does not hold the bridge. */
+const LIVE_SEND_DEADLINE_MS = 15_000;
+/** One frame may take this long; a hung page costs one picture, not the wait. */
+const LIVE_FRAME_DEADLINE_MS = 5_000;
+
+/** `p`, or `null` once `ms` passed or `signal` aborted — whichever comes first. `p` keeps running. */
+function bounded<T>(p: Promise<T>, ms: number, signal: AbortSignal): Promise<T | null> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      resolve(null);
+      return;
+    }
+    const settle = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = (): void => {
+      settle();
+      resolve(null);
+    };
+    const timer = setTimeout(onAbort, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+    p.then(
+      (value) => {
+        settle();
+        resolve(value);
+      },
+      (error: unknown) => {
+        settle();
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
+}
+
 function errText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -192,8 +266,13 @@ export function createLiveHumanBridge(options: LiveBridgeOptions): HumanBridge {
     try {
       if (messenger !== null) {
         try {
-          const sent = await messenger.send({ text: humanLinkText(site, options.dashboardBaseUrl, runId), jobId: run.jobId });
-          if (!sent.ok) console.error(`[${businessId}] live view link not sent`, sent.error ?? '');
+          const sent = await bounded(
+            messenger.send({ text: humanLinkText(site, options.dashboardBaseUrl, runId), jobId: run.jobId }),
+            LIVE_SEND_DEADLINE_MS,
+            signal,
+          );
+          if (sent === null) console.error(`[${businessId}] live view link: the send did not finish`);
+          else if (!sent.ok) console.error(`[${businessId}] live view link not sent`, sent.error ?? '');
         } catch (error) {
           console.error(`[${businessId}] live view link not sent`, errText(error));
         }
@@ -201,15 +280,15 @@ export function createLiveHumanBridge(options: LiveBridgeOptions): HumanBridge {
       const deadline = Date.now() + waitMs;
       while (!signal.aborted && Date.now() < deadline) {
         try {
-          const frame = await session.frame();
-          await withBusiness(businessId, (db) => writeLiveFrame(db, runId, frame));
+          const frame = await bounded(session.frame(), LIVE_FRAME_DEADLINE_MS, signal);
+          if (frame !== null) await withBusiness(businessId, (db) => writeLiveFrame(db, runId, frame));
         } catch (error) {
           // A frame that failed costs one second of picture, not the wait.
           console.error(`[${businessId}] live frame failed`, errText(error));
         }
         let commands: LiveCommand[] = [];
         try {
-          commands = await withBusiness(businessId, (db) => takeLiveCommands(db, runId));
+          commands = await withBusiness(businessId, (db) => takeLiveCommands(db, runId, waitMs));
         } catch (error) {
           console.error(`[${businessId}] live commands unreadable`, errText(error));
         }

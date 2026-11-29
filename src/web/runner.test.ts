@@ -468,9 +468,22 @@ describe('research runner', () => {
     const runId = await seedRun();
     await w((db) => claimRun(db, runId, 'a-dead-worker'));
     await testDb().query(`UPDATE web_research_runs SET lease_until = now() - interval '1 minute' WHERE run_id = $1`, [runId]);
+    // A dead worker's live rows (M3): the sweep removes them with the run.
+    await testDb().query(
+      `INSERT INTO web_live_frames (business_id, run_id, frame, width, height) VALUES ($1, $2, '\\xff'::bytea, 1, 1)`,
+      [TEST_BUSINESS, runId],
+    );
+    await testDb().query(
+      `INSERT INTO web_live_commands (business_id, command_id, run_id, kind) VALUES ($1, 'c1', $2, 'done')`,
+      [TEST_BUSINESS, runId],
+    );
     const sent: Sent = { texts: [], files: 0 };
     const r = runner(async () => ({ raw: '', costUsd: null }));
     expect(await r.sweepStale(TEST_BUSINESS, delivery(sent))).toBe(1);
+    const liveLeft =
+      ((await testDb().query(`SELECT 1 FROM web_live_frames WHERE run_id = $1`, [runId])).rowCount ?? 0) +
+      ((await testDb().query(`SELECT 1 FROM web_live_commands WHERE run_id = $1`, [runId])).rowCount ?? 0);
+    expect(liveLeft).toBe(0);
     expect(await r.sweepStale(TEST_BUSINESS, delivery(sent))).toBe(0);
     const row = await runRow(runId);
     expect(row.state).toBe('interrupted');

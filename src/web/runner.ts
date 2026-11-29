@@ -40,6 +40,7 @@ import {
   type RunControl,
 } from './run-one.js';
 import type { SearchProvider } from './search.js';
+import { clearLiveRows } from './live.js';
 import { claimRun, queuedRuns, saveFindings, staleRuns, type ResearchRun } from './store.js';
 
 export { SIGNATURE_LOST_HE } from './run-one.js';
@@ -151,6 +152,8 @@ export function createResearchRunner(deps: ResearchRunnerDeps): ResearchRunner {
           );
           if (!won) continue;
           ended += 1;
+          // A dead worker never ran its bridge's cleanup: its live rows go with the run.
+          await withBusiness(businessId, (db) => clearLiveRows(db, run.runId)).catch(() => undefined);
           // A scope, not a held connection: no connection is held across the sends.
           await deliverResearch(
             (fn) => withBusiness(businessId, fn),

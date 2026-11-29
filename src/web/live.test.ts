@@ -9,7 +9,14 @@ import { closePool, withBusiness } from '../db/pool.js';
 import { resetDatabase, testDb, TEST_BUSINESS } from '../test/db.js';
 import type { BossMessenger } from '../whatsapp/messenger.js';
 import type { BrowserSession, PageSnapshot } from './browser-host.js';
-import { createLiveHumanBridge, humanLinkText, insertLiveCommand } from './live.js';
+import {
+  createLiveHumanBridge,
+  enterAwaitingHuman,
+  humanLinkText,
+  insertLiveCommand,
+  leaveAwaitingHuman,
+  takeLiveCommands,
+} from './live.js';
 import { claimRun, createRun, type ResearchRun } from './store.js';
 
 const w = <T>(fn: Parameters<typeof withBusiness<T>>[1]) => withBusiness(TEST_BUSINESS, fn);
@@ -201,6 +208,93 @@ describe('CAPTCHA live bridge', () => {
     expect(await outcome).toBe('timeout');
     expect((await row(run.runId)).state).toBe('running');
     expect(await liveRows(run.runId)).toBe(0);
+  });
+
+  it('a command left from an earlier wait is never applied in a later wait, and a stale done does not end it (I1)', async () => {
+    const run = await runningRun();
+    const rec: Recorder = { clicks: [], scrolls: [] };
+    const bridge = createLiveHumanBridge({ dashboardBaseUrl: 'https://dash.example', pollMs: 10 });
+    const args = {
+      businessId: TEST_BUSINESS,
+      run,
+      session: fakeSession(rec),
+      reason: 'captcha',
+      site: 'shop.example',
+      messenger: null,
+      signal: new AbortController().signal,
+    };
+    const first = bridge(args);
+    await waitFor(frameExists(run.runId));
+    await w((db) => insertLiveCommand(db, run.runId, { kind: 'done' }));
+    expect(await first).toBe('solved');
+    // Rows that outlived the first wait (as if its cleanup had been lost).
+    await testDb().query(
+      `INSERT INTO web_live_commands (business_id, command_id, run_id, kind, x, y, dy, created_at)
+       VALUES ($1, 'old-click', $2, 'click', 9, 9, NULL, now() - interval '1 minute'),
+              ($1, 'old-done', $2, 'done', NULL, NULL, NULL, now() - interval '1 minute')`,
+      [TEST_BUSINESS, run.runId],
+    );
+    let settled = false;
+    const second = bridge(args).finally(() => {
+      settled = true;
+    });
+    await waitFor(frameExists(run.runId));
+    await new Promise((r) => setTimeout(r, 100)); // several polls
+    expect(settled).toBe(false);
+    expect(rec.clicks).toEqual([]);
+    expect((await testDb().query(`SELECT 1 FROM web_live_commands WHERE run_id = $1`, [run.runId])).rowCount).toBe(0);
+    // The new wait does answer a new command.
+    await w((db) => insertLiveCommand(db, run.runId, { kind: 'skip' }));
+    expect(await second).toBe('skipped');
+    expect(rec.clicks).toEqual([]);
+  });
+
+  it('takeLiveCommands takes only commands created in the current wait (I1)', async () => {
+    const run = await runningRun();
+    expect(await w((db) => enterAwaitingHuman(db, run.runId, 300_000))).toBe(true);
+    await testDb().query(
+      `INSERT INTO web_live_commands (business_id, command_id, run_id, kind, x, y, created_at)
+       VALUES ($1, 'before-wait', $2, 'click', 1, 1, now() - interval '1 minute')`,
+      [TEST_BUSINESS, run.runId],
+    );
+    expect(await w((db) => insertLiveCommand(db, run.runId, { kind: 'click', x: 2, y: 3 }))).toBe(true);
+    expect(await w((db) => takeLiveCommands(db, run.runId, 300_000))).toEqual([{ kind: 'click', x: 2, y: 3 }]);
+    const { rows } = await testDb().query(`SELECT consumed_at FROM web_live_commands WHERE command_id = 'before-wait'`);
+    expect(rows[0].consumed_at).toBeNull();
+  });
+
+  it('the command insert is conditional: nothing is written once the run left awaiting_human (I1)', async () => {
+    const run = await runningRun();
+    expect(await w((db) => insertLiveCommand(db, run.runId, { kind: 'done' }))).toBe(false);
+    expect(await w((db) => enterAwaitingHuman(db, run.runId, 300_000))).toBe(true);
+    expect(await w((db) => insertLiveCommand(db, run.runId, { kind: 'scroll', dy: 10 }))).toBe(true);
+    await w((db) => leaveAwaitingHuman(db, run.runId));
+    expect((await row(run.runId)).state).toBe('running');
+    expect(await liveRows(run.runId)).toBe(0);
+    expect(await w((db) => insertLiveCommand(db, run.runId, { kind: 'done' }))).toBe(false);
+    expect(await liveRows(run.runId)).toBe(0);
+  });
+
+  it('a hung WhatsApp send and a hung frame do not hold the bridge (M2)', async () => {
+    const run = await runningRun();
+    const controller = new AbortController();
+    const hung: BossMessenger = { channel: 'whatsapp', send: () => new Promise(() => undefined) };
+    const session = { ...fakeSession({ clicks: [], scrolls: [] }), frame: () => new Promise<never>(() => undefined) };
+    const outcome = createLiveHumanBridge({ dashboardBaseUrl: 'https://dash.example', pollMs: 10 })({
+      businessId: TEST_BUSINESS,
+      run,
+      session,
+      reason: 'captcha',
+      site: 'shop.example',
+      messenger: hung,
+      signal: controller.signal,
+    });
+    await waitFor(async () => (await row(run.runId)).state === 'awaiting_human');
+    controller.abort();
+    const started = Date.now();
+    expect(await outcome).toBe('timeout');
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect((await row(run.runId)).state).toBe('running');
   });
 
   it('the link text falls back when there is no site', () => {

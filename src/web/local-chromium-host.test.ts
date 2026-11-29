@@ -363,7 +363,7 @@ describe('local Chromium host — unit (fake browser)', () => {
       expect(spec?.args).toContain('--proxy-bypass-list=<-loopback>');
       expect(spec?.executablePath).toBe('/fake/chrome');
       const cs = world.contextSpecs[0];
-      expect(cs).toMatchObject({ acceptDownloads: false, permissions: [], viewport: { width: 1280, height: 900 }, locale: 'he-IL', serviceWorkers: 'block' });
+      expect(cs).toMatchObject({ acceptDownloads: false, permissions: [], viewport: { width: 1280, height: 900 }, deviceScaleFactor: 1, locale: 'he-IL', serviceWorkers: 'block' });
       expect(cs?.userAgent).toMatch(/Chrome\/131\.0\.0\.0/);
       expect(cs?.userAgent).not.toMatch(/Headless/);
     } finally {
