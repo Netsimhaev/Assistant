@@ -125,6 +125,7 @@ import {
   handleCalendarSignPost,
   handleCalendarStatus,
 } from './calendar-connect.js';
+import { handleWebRevertPost, handleWebSignPost, handleWebStatus } from './web-connect.js';
 import {
   handleAutoReplyRevertPost,
   handleAutoReplySignPost,
@@ -3602,6 +3603,16 @@ async function route(
   }
   if (method === 'POST' && pathname === '/connections/whatsapp-contacts/revert') {
     return handleWhatsAppContactsRevertPost(res, db, session, await readFormBody(req));
+  }
+  // The isolated browser: sign + live binding in one transaction.
+  if (method === 'GET' && pathname === '/connections/web') {
+    return handleWebStatus(res, db, issueCsrfToken(session.sessionId));
+  }
+  if (method === 'POST' && pathname === '/connections/web/sign') {
+    return handleWebSignPost(res, db, session, await readFormBody(req));
+  }
+  if (method === 'POST' && pathname === '/connections/web/revert') {
+    return handleWebRevertPost(res, db, session, await readFormBody(req));
   }
   // External systems: the owner signs what the technician drafted (Stage D).
   if (method === 'GET' && pathname === '/systems') return handleSystems(res, db);

@@ -932,6 +932,11 @@ ${
 }
 ${
   options.charterStatus === 'ok'
+    ? '<p><a href="/connections/web">גלישה באינטרנט — חיפוש וקריאת אתרים, חתימה וביטול</a></p>'
+    : ''
+}
+${
+  options.charterStatus === 'ok'
     ? '<p><a href="/connections/external">מערכות חיצוניות (מערכת לקוחות, הנהלת חשבונות ועוד) — חתימה, שינוי והסרה</a> · <a href="/systems">מה הגיע מהן</a></p>'
     : ''
 }
