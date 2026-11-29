@@ -13,7 +13,7 @@
  *    admin, the suspension, the exact name, no scheduler pass in flight), run
  *    `delete_business_rows` (migration 081 — every table, found at call time),
  *    and set the status to `deleting`. A refusal changes nothing.
- * 2. `deleteBusinessFiles` — the document, produced and inbox folders. Never the save
+ * 2. `deleteBusinessFiles` — the document, produced, web and inbox folders. Never the save
  *    folder: those are the owner's own copies on her machine's share
  *    (`doc.save`), and a business re-created with the same id is refused
  *    while it still holds a file (`createBusiness`).
@@ -260,13 +260,17 @@ export type DeleteBusinessFilesResult =
  * document folder, the produced-files folder (`<DOCUMENT_ROOT>/produced/<id>`
  * — the production loop's tree, `produced/<businessId>/<productionId>/…`,
  * which sits beside the business folders and not inside its own), and the
- * inbox folder. Only for an id that already passed `isValidBusinessId`.
+ * research screenshots folder (`<DOCUMENT_ROOT>/web/<id>`, the same shape),
+ * and the inbox folder. Only for an id that already passed `isValidBusinessId`.
  */
 function deletableFolders(businessId: string): Array<{ label: string; root: string; folder: string }> {
   const folders = businessFolders(businessId);
   const out = [
     { label: 'DOCUMENT_ROOT', root: config.documentRoot, folder: folders.document },
     { label: 'DOCUMENT_ROOT/produced', root: join(config.documentRoot, 'produced'), folder: folders.produced },
+    // The screenshots web research kept: `<DOCUMENT_ROOT>/web/<id>/<runId>/…`,
+    // a sibling tree like `produced`, outside the folder `know.reader` reads.
+    { label: 'DOCUMENT_ROOT/web', root: join(config.documentRoot, 'web'), folder: folders.web },
   ];
   if (folders.inbox !== null && config.documentInboxRoot !== null) {
     out.push({ label: 'DOCUMENT_INBOX_ROOT', root: config.documentInboxRoot, folder: folders.inbox });
@@ -286,8 +290,8 @@ function isBusinessFolderUnder(folder: string, root: string, businessId: string)
 }
 
 /**
- * The file step: removes `<DOCUMENT_ROOT>/<id>`, `<DOCUMENT_ROOT>/produced/<id>`
- * and `<DOCUMENT_INBOX_ROOT>/<id>` whole. Never the save folder.
+ * The file step: removes `<DOCUMENT_ROOT>/<id>`, `<DOCUMENT_ROOT>/produced/<id>`,
+ * `<DOCUMENT_ROOT>/web/<id>` and `<DOCUMENT_INBOX_ROOT>/<id>` whole. Never the save folder.
  *
  * Gated on the database: only a business whose registry row says `deleting`
  * — its rows already gone (`deleteBusinessRows`) — loses its files. Any other
@@ -351,7 +355,7 @@ async function folderExists(folder: string): Promise<boolean> {
 
 /**
  * The last step: deletes the registry row — only while its status is
- * `deleting` and only once the document, produced and inbox folders no longer exist.
+ * `deleting` and only once the document, produced, web and inbox folders no longer exist.
  * The save folder is not checked (it is never removed). Returns whether it
  * removed the row.
  */

@@ -441,6 +441,27 @@ describe('a file failure', () => {
     expect(await statusOf(ACME)).toBe('deleting');
   });
 
+  it('a web screenshots folder that will not go is named in plain Hebrew', async () => {
+    await seedAcme();
+    const webFolder = join(config.documentRoot, 'web', ACME);
+    await mkdir(join(webFolder, 'RUN-1'), { recursive: true });
+    await writeFile(join(webFolder, 'RUN-1', 'SHOT-1.png'), 'x');
+    const baseUrl = await startPanel({
+      fetchImpl: stubFetch,
+      rm: async (path, options) => {
+        if (path === webFolder) throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+        await rm(path, options);
+      },
+    });
+    const { cookie } = await head();
+    const csrf = csrfIn(await (await get(baseUrl, `/businesses/${ACME}/delete`, cookie)).text());
+    const html = await (await post(baseUrl, `/businesses/${ACME}/delete`, { csrf, name: ACME_NAME }, cookie)).text();
+    expect(html).toContain('תיקיית צילומי המסך: 1');
+    expect(html).not.toContain('תיקיית המסמכים: 1');
+    expect(html).not.toContain('DOCUMENT_ROOT');
+    expect(await statusOf(ACME)).toBe('deleting');
+  });
+
   it('a retry by a staff member whose head role was removed after the session was read is 403', async () => {
     // The panel reads `is_head` with the session, so the race is a role
     // removed between that read and the retry: drive the route with a viewer

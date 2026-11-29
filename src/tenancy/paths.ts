@@ -69,12 +69,14 @@ export function isFolderOfBusiness(folder: string, businessId: string): boolean 
   return isValidBusinessId(businessId) && basename(resolve(folder)) === businessId;
 }
 
-/** The three folders of one business on the server; `null` where the server has no such root. */
+/** The folders of one business on the server; `null` where the server has no such root. */
 export interface BusinessFolders {
   /** `<DOCUMENT_ROOT>/<businessId>` — ingested documents and the logo. */
   document: string;
   /** `<DOCUMENT_ROOT>/produced/<businessId>` — the files the production loop wrote. */
   produced: string;
+  /** `<DOCUMENT_ROOT>/web/<businessId>` — the screenshots web research kept (`webShotDir`). */
+  web: string;
   /** `<DOCUMENT_INBOX_ROOT>/<businessId>`, or `null` when the server has no inbox root. */
   inbox: string | null;
   /** `<DOCUMENT_SAVE_ROOT>/<businessId>`, or `null` when the server has no save root. */
@@ -93,6 +95,7 @@ export function businessFolders(businessId: string): BusinessFolders {
   return {
     document: join(config.documentRoot, id),
     produced: join(config.documentRoot, 'produced', id),
+    web: webShotDir(id),
     inbox: config.documentInboxRoot === null ? null : join(config.documentInboxRoot, id),
     save: config.documentSaveRoot === null ? null : join(config.documentSaveRoot, id),
   };
