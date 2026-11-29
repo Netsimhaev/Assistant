@@ -1534,3 +1534,60 @@ describe('reportWhatsAppJobs — document production (spec §4)', () => {
     expect(messenger.sentJobIds).toEqual([refused]);
   });
 });
+
+describe('reportWhatsAppJobs — web research (isolated browser part 1)', () => {
+  beforeEach(async () => {
+    await resetDatabase();
+    charterCounter = 0;
+  });
+
+  afterAll(async () => {
+    await closePool();
+  });
+
+  const RESEARCH_PLAN = Plan.parse({
+    goal: 'לחפש מחיר',
+    steps: [
+      {
+        id: 's1',
+        agent: 'ops.web',
+        intent: 'research',
+        toolName: 'web.research',
+        input: { question: 'כמה עולה מקדחה', maxSites: 3 },
+      },
+    ],
+  });
+
+  /** A closed WhatsApp-linked job whose only step is web.research; `queued` adds its run row. */
+  async function researchJob(queued: boolean): Promise<string> {
+    const bundle = await install();
+    const job = await jobInExecute(bundle);
+    await withBusiness(BUSINESS, (db) => bindPlanToJob(db, job.jobId, RESEARCH_PLAN));
+    await linkToWhatsApp(job.jobId);
+    if (queued) {
+      await testDb().query(
+        `INSERT INTO web_research_runs (business_id, run_id, job_id, question, max_sites)
+         VALUES ($1, $2, $3, 'כמה עולה מקדחה', 3)`,
+        [BUSINESS, `WR-${job.jobId}`, job.jobId],
+      );
+    }
+    await withBusiness(BUSINESS, (db) => transition(db, job.jobId, { to: 'verify', actor: 'orchestrator', reason: 'ran' }));
+    await withBusiness(BUSINESS, (db) => transition(db, job.jobId, { to: 'remember', actor: 'orchestrator', reason: 'r' }));
+    await withBusiness(BUSINESS, (db) => transition(db, job.jobId, { to: 'closed', actor: 'orchestrator', reason: 'queued' }));
+    return job.jobId;
+  }
+
+  it('a job whose only step is web.research and that queued a run is not reported — the research delivery is the report', async () => {
+    await researchJob(true);
+    const messenger = fakeMessenger();
+    const report = await withBusiness(BUSINESS, (db) => reportWhatsAppJobs(db, { messenger }));
+    expect(report.reported).toBe(0);
+    expect(messenger.sentTexts).toEqual([]);
+
+    // Control: the same job with no run row IS reported.
+    const refused = await researchJob(false);
+    const second = await withBusiness(BUSINESS, (db) => reportWhatsAppJobs(db, { messenger }));
+    expect(second.reported).toBe(1);
+    expect(messenger.sentJobIds).toEqual([refused]);
+  });
+});

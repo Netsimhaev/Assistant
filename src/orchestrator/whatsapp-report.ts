@@ -532,6 +532,22 @@ async function reportCandidates(db: BusinessDb): Promise<ReportCandidate[]> {
              WHERE dp.business_id = j.business_id AND dp.origin_job_id = j.job_id
           )
         )
+        -- Isolated browser part 1: a job whose plan's only step is
+        -- web.research and that queued a research run is reported by the
+        -- research delivery, not by a "done" sentence here — the run has
+        -- not even started when the job closes.
+        AND NOT (
+          EXISTS (
+            SELECT 1 FROM job_plans p
+             WHERE p.business_id = j.business_id AND p.job_id = j.job_id
+               AND jsonb_array_length(p.plan -> 'steps') = 1
+               AND p.plan -> 'steps' -> 0 ->> 'toolName' = 'web.research'
+          )
+          AND EXISTS (
+            SELECT 1 FROM web_research_runs wr
+             WHERE wr.business_id = j.business_id AND wr.job_id = j.job_id
+          )
+        )
         AND NOT (
           j.phase = 'failed'
           AND (SELECT st.reason FROM job_steps st
