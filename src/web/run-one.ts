@@ -94,12 +94,19 @@ const STOP_TEXT = 'research stopped — return your findings JSON now with what 
 const SEARCH_OFF_TEXT = 'search is not configured — open sites directly';
 const SEARCH_CAP_TEXT = 'the daily search limit is reached — open sites directly';
 
-/** Task 10 plugs the live view in here; until then every CAPTCHA site is skipped. */
+/**
+ * The live view (`live.ts`, Task 10) plugs in here; the default skips every
+ * CAPTCHA site. `site` is the host the agent was last on (from a page — the
+ * bridge cleans it); `messenger` is the owner seam of the pass that started
+ * the run (null: no WhatsApp).
+ */
 export type HumanBridge = (input: {
   businessId: string;
   run: ResearchRun;
   session: BrowserSession;
   reason: string;
+  site: string | null;
+  messenger: BossMessenger | null;
   signal: AbortSignal;
 }) => Promise<'solved' | 'skipped' | 'timeout'>;
 
@@ -214,9 +221,13 @@ export async function runOne(
   let stopReason: string | null = null;
   let leaseLost = false;
   let graceTimer: ReturnType<typeof setTimeout> | null = null;
+  // The human wait in flight, if any: a stop or a lost lease ends it at once.
+  let humanWait: AbortController | null = null;
+  controller.signal.addEventListener('abort', () => humanWait?.abort(), { once: true });
   const stop = (why: string): void => {
     if (stopReason !== null) return;
     stopReason = why;
+    humanWait?.abort();
     graceTimer = setTimeout(() => controller.abort(), deps.stopGraceMs);
   };
   const timer = new PausableTimer(deps.timeoutMs, () => stop('timeout'));
@@ -334,15 +345,30 @@ export async function runOne(
       let outcome: 'solved' | 'skipped' | 'timeout';
       // Raced against the human wait: a bridge that never answers cannot hold the run.
       let waitTimer: ReturnType<typeof setTimeout> | undefined;
+      // Its own signal: whichever way the wait ends, the bridge is told to stop
+      // relaying (it cleans up its live rows and puts the run back by itself).
+      const wait = new AbortController();
+      humanWait = wait;
+      if (controller.signal.aborted) wait.abort();
       try {
         outcome = await Promise.race([
-          deps.humanBridge({ businessId, run, session: browser, reason, signal: controller.signal }),
+          deps.humanBridge({
+            businessId,
+            run,
+            session: browser,
+            reason,
+            site: lastUrl === null ? null : hostOf(lastUrl),
+            messenger: delivery.messenger,
+            signal: wait.signal,
+          }),
           new Promise<'timeout'>((resolve) => {
             waitTimer = setTimeout(() => resolve('timeout'), deps.humanWaitMs);
           }),
         ]);
       } finally {
         if (waitTimer !== undefined) clearTimeout(waitTimer);
+        wait.abort();
+        humanWait = null;
         timer.start();
       }
       if (outcome !== 'solved' && lastUrl !== null) {

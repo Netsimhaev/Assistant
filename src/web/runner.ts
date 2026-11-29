@@ -58,7 +58,7 @@ export interface ResearchRunnerDeps {
   concurrency?: number;
   /** The dashboard base the delivery links to (`ServerRuntime.dashboardBaseUrl`). */
   dashboardBaseUrl?: string;
-  /** Task 10's live view. Default: every CAPTCHA site is skipped. */
+  /** The CAPTCHA live view (`createLiveHumanBridge`, `live.ts`). Default: every CAPTCHA site is skipped. */
   humanBridge?: HumanBridge;
   /** Task 12's "send the screenshot to …?" question. Default: nothing. */
   onScreenshotRequest?: (businessId: string, run: ResearchRun, shotId: string) => Promise<void>;

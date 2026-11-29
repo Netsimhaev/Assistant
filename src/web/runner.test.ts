@@ -26,6 +26,7 @@ import type { BossMessenger } from '../whatsapp/messenger.js';
 import type { BrowserHost, BrowserSession, PageSnapshot } from './browser-host.js';
 import { INTERRUPTED_EMPTY_HE, INTERRUPTED_HE, INTERRUPTED_SHOTS_HE } from './deliver.js';
 import type { EgressProxy } from './egress-proxy.js';
+import { createLiveHumanBridge } from './live.js';
 import { createResearchRunner, SIGNATURE_LOST_HE, type ResearchDelivery } from './runner.js';
 import type { SearchProvider } from './search.js';
 import { claimRun, createRun } from './store.js';
@@ -406,6 +407,61 @@ describe('research runner', () => {
     await r.startQueued(TEST_BUSINESS, delivery({ texts: [], files: 0 }));
     await r.drain();
     expect(outcomes).toEqual(['timeout']);
+  });
+
+  it('timeout resolves \'timeout\' and the site is blocked: captcha (live bridge, owner told once)', async () => {
+    const runId = await seedRun();
+    const sent: Sent = { texts: [], files: 0 };
+    const outcomes: string[] = [];
+    const r = runner(
+      async ({ tools }) => {
+        await tools.navigate(PAGE);
+        outcomes.push(await tools.requestHuman('captcha'));
+        return { raw: '{"items":[],"blocked":[]}', costUsd: null };
+      },
+      {
+        humanBridge: createLiveHumanBridge({ dashboardBaseUrl: 'https://dash.example', pollMs: 10, waitMs: 100 }),
+        humanWaitMs: 10_000,
+      },
+    );
+    await r.startQueued(TEST_BUSINESS, delivery(sent));
+    await r.drain();
+    expect(outcomes).toEqual(['timeout']);
+    expect(sent.texts[0]).toBe(
+      `האתר shop.example ביקש לוודא שאני לא רובוט — לחץ כאן: https://dash.example/research/${runId}/live`,
+    );
+    const { rows } = await testDb().query(`SELECT findings, human_until FROM web_research_runs WHERE run_id = $1`, [runId]);
+    expect(rows[0].findings.blocked).toEqual([{ site: 'shop.example', reason: 'captcha' }]);
+    expect(rows[0].human_until).toBeNull();
+    const live = await testDb().query(`SELECT 1 FROM web_live_frames WHERE run_id = $1`, [runId]);
+    expect(live.rowCount).toBe(0);
+  });
+
+  it('a stop during the live wait ends it at once and the run is interrupted', async () => {
+    const runId = await seedRun();
+    const outcomes: string[] = [];
+    const r = runner(
+      async ({ tools }) => {
+        await tools.navigate(PAGE);
+        outcomes.push(await tools.requestHuman('captcha'));
+        return { raw: '{"items":[],"blocked":[]}', costUsd: null };
+      },
+      { humanBridge: createLiveHumanBridge({ dashboardBaseUrl: 'https://dash.example', pollMs: 10, waitMs: 60_000 }) },
+    );
+    await r.startQueued(TEST_BUSINESS, delivery({ texts: [], files: 0 }));
+    const end = Date.now() + 5_000;
+    while (Date.now() < end) {
+      const { rowCount } = await testDb().query(`SELECT 1 FROM web_live_frames WHERE run_id = $1`, [runId]);
+      if ((rowCount ?? 0) > 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const started = Date.now();
+    r.stopAll('shutdown');
+    await r.drain();
+    // Well inside the 2 s stop grace: the wait itself was ended, not the agent aborted.
+    expect(Date.now() - started).toBeLessThan(1_500);
+    expect(outcomes).toEqual(['timeout']);
+    expect((await runRow(runId)).state).toBe('interrupted');
   });
 
   it('stale lease becomes interrupted and is delivered once (Review Focus 3)', async () => {

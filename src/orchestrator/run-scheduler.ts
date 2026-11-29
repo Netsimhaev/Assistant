@@ -24,6 +24,7 @@ import { buildServerRuntime } from './runtime.js';
 import { runWebResearcher } from '../sdk/web-researcher.js';
 import { startEgressProxy } from '../web/egress-proxy.js';
 import { localChromiumHost } from '../web/local-chromium-host.js';
+import { createLiveHumanBridge } from '../web/live.js';
 import { createResearchRunner } from '../web/runner.js';
 import {
   SCHEDULER_BUSINESS_DEADLINE_MS,
@@ -63,6 +64,8 @@ const researchRunner = createResearchRunner({
   researcher: runWebResearcher,
   proxy: () => startEgressProxy(),
   dashboardBaseUrl: server.dashboardBaseUrl,
+  // The CAPTCHA live view: the owner gets a WhatsApp link and solves it in the dashboard.
+  humanBridge: createLiveHumanBridge({ dashboardBaseUrl: server.dashboardBaseUrl }),
 });
 
 // Kept across intervals: who still has a pass in the air, and where the

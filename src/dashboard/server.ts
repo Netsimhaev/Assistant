@@ -157,6 +157,7 @@ import {
   handleLedgerSettingsGet,
   handleLedgerSettingsPost,
 } from './ledger-routes.js';
+import { handleResearchLive, RESEARCH_LIVE_PATH, type LiveAction } from './research-live-routes.js';
 import { DESCRIPTION_SETTINGS_PATH, handleDescriptionGet, handleDescriptionPost } from './description-routes.js';
 import {
   PEOPLE_ACTION_PATH,
@@ -3691,6 +3692,19 @@ async function route(
   }
 
   // The task ledger ("הפנקס"): list + owner actions, settings, critical rules.
+  // The CAPTCHA live view (web research, spec §6.7): page and frame are GET, the rest POST.
+  const researchLiveMatch = RESEARCH_LIVE_PATH.exec(pathname);
+  if (researchLiveMatch?.[1] !== undefined) {
+    const liveRunId = decodePathSegment(researchLiveMatch[1]);
+    if (liveRunId === null) return notFound(res);
+    const action = (researchLiveMatch[2] ?? 'page') as LiveAction;
+    const isGet = action === 'page' || action === 'frame';
+    if (method === 'GET' && isGet) return handleResearchLive(res, db, session, liveRunId, action, null);
+    if (method === 'POST' && !isGet) {
+      return handleResearchLive(res, db, session, liveRunId, action, await readFormBody(req));
+    }
+    return notFound(res);
+  }
   if (method === 'GET' && pathname === '/ledger') return handleLedgerGet(res, db, session, requestUrl);
   if (method === 'GET' && pathname === '/ledger/settings') return handleLedgerSettingsGet(res, db, session);
   if (method === 'POST' && pathname === '/ledger/settings') {
