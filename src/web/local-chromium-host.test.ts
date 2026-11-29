@@ -12,6 +12,9 @@ import {
   parseRefs,
   routeAllows,
   PAGE_TEXT_MAX_CHARS,
+  PAGE_TREE_MAX_CHARS,
+  PAGE_TITLE_MAX_CHARS,
+  capTree,
   type HostContext,
   type HostPage,
   type HostRoute,
@@ -45,6 +48,8 @@ interface FakeWorld {
   contextSpecs: ContextSpec[];
   closed: number;
   killed: number;
+  /** The URL the fake page is on — a test may move it (the page navigating itself). */
+  current: string;
 }
 
 function fakeLauncher(world: FakeWorld, pid: number | undefined = 4242) {
@@ -61,21 +66,20 @@ function fakeLauncher(world: FakeWorld, pid: number | undefined = 4242) {
       },
       newContext: async (cs: ContextSpec): Promise<HostContext> => {
         world.contextSpecs.push(cs);
-        let current = 'about:blank';
         const page: HostPage = {
           goto: async (url) => {
             world.gotoCalls.push(url);
-            current = url;
+            world.current = url;
           },
-          url: () => current,
-          title: async () => world.sites[current]?.title ?? '',
-          bodyText: async () => world.sites[current]?.text ?? '',
-          ariaTree: async () => world.sites[current]?.tree ?? '',
-          frameSources: async () => world.sites[current]?.frames ?? [],
+          url: () => world.current,
+          title: async () => world.sites[world.current]?.title ?? '',
+          bodyText: async () => world.sites[world.current]?.text ?? '',
+          ariaTree: async () => world.sites[world.current]?.tree ?? '',
+          frameUrls: async () => world.sites[world.current]?.frames ?? [],
           clickRef: async (ref) => {
             world.clicks.push(ref);
-            const to = world.sites[current]?.links?.[ref];
-            if (to !== undefined) current = to;
+            const to = world.sites[world.current]?.links?.[ref];
+            if (to !== undefined) world.current = to;
           },
           settle: async () => undefined,
           screenshotPng: async () => Buffer.from('png'),
@@ -95,7 +99,7 @@ function fakeLauncher(world: FakeWorld, pid: number | undefined = 4242) {
 }
 
 function newWorld(sites: Record<string, FakeSite> = {}): FakeWorld {
-  return { sites, gotoCalls: [], clicks: [], routes: [], specs: [], contextSpecs: [], closed: 0, killed: 0 };
+  return { sites, gotoCalls: [], clicks: [], routes: [], specs: [], contextSpecs: [], closed: 0, killed: 0, current: 'about:blank' };
 }
 
 const sessions: BrowserSession[] = [];
@@ -196,6 +200,96 @@ describe('local Chromium host — unit (fake browser)', () => {
     await s.navigate('https://p2.example/');
     await expect(s.navClick('e1')).rejects.toBeInstanceOf(PageCapError);
     expect(s.visited().has('https://over.example/')).toBe(false);
+  });
+
+  it('snapshot counts a page the page navigated to by itself', async () => {
+    const world = newWorld({
+      'https://a.example/': { title: 'a', text: 'a', tree: '' },
+      'https://b.example/': { title: 'b', text: 'b', tree: '' },
+      'https://c.example/': { title: 'c', text: 'secret c', tree: '- link [ref=e1]' },
+    });
+    const s = await openFake(world, 2);
+    await s.navigate('https://a.example/');
+    world.current = 'https://b.example/'; // JS on a navigated away
+    const b = await s.snapshot();
+    expect(b.url).toBe('https://b.example/');
+    expect(s.pages()).toBe(2);
+    world.current = 'https://c.example/#top'; // and again — the 3rd page
+    await expect(s.snapshot()).rejects.toBeInstanceOf(PageCapError);
+    expect(world.current).toBe('about:blank');
+    expect([...s.visited().keys()]).toEqual(['https://a.example/', 'https://b.example/']);
+    expect(s.pages()).toBe(2);
+    // Exhausted: nothing is read again, and no ref is clickable.
+    await expect(s.snapshot()).rejects.toBeInstanceOf(PageCapError);
+    await expect(s.navigate('https://a.example/')).rejects.toBeInstanceOf(PageCapError);
+    await expect(s.navClick('e1')).rejects.toBeInstanceOf(PageCapError);
+    expect(world.clicks).toEqual([]);
+  });
+
+  it('snapshot() after a navClick PageCapError throws and returns nothing', async () => {
+    const world = newWorld({
+      'https://p1.example/': { title: '', text: 'one', tree: '- link [ref=e1]', links: { e1: 'https://over.example/' } },
+      'https://over.example/': { title: '', text: 'over-cap secret', tree: '- link [ref=e5]' },
+    });
+    const s = await openFake(world, 1);
+    await s.navigate('https://p1.example/');
+    await expect(s.navClick('e1')).rejects.toBeInstanceOf(PageCapError);
+    expect(world.current).toBe('about:blank');
+    const after = s.snapshot();
+    await expect(after).rejects.toBeInstanceOf(PageCapError);
+    expect([...s.visited().values()]).toEqual(['one']);
+  });
+
+  it('visited is keyed without the fragment', async () => {
+    const world = newWorld({ 'https://a.example/x#one': { title: '', text: 'a', tree: '' }, 'https://a.example/x#two': { title: '', text: 'a2', tree: '' } });
+    const s = await openFake(world);
+    await s.navigate('https://a.example/x#one');
+    await s.navigate('https://a.example/x#two');
+    expect([...s.visited().keys()]).toEqual(['https://a.example/x']);
+    expect(s.pages()).toBe(1);
+  });
+
+  it('caps the tree at a line boundary and parses refs from the kept part only', async () => {
+    expect(PAGE_TREE_MAX_CHARS).toBe(40_000);
+    const line = `- link "${'x'.repeat(80)}" [ref=e`;
+    const lines: string[] = [];
+    for (let i = 1; lines.join('\n').length < 45_000; i += 1) lines.push(`${line}${i}]`);
+    const tree = lines.join('\n');
+    const kept = capTree(tree);
+    expect(kept.length).toBeLessThanOrEqual(40_000);
+    expect(tree.startsWith(kept)).toBe(true);
+    expect(tree[kept.length]).toBe('\n');
+    const world = newWorld({ 'https://big.example/': { title: 't'.repeat(900), text: '', tree } });
+    const s = await openFake(world);
+    const snap = await s.navigate('https://big.example/');
+    expect(snap.tree).toBe(kept);
+    expect(snap.title.length).toBe(PAGE_TITLE_MAX_CHARS);
+    expect(PAGE_TITLE_MAX_CHARS).toBe(500);
+    const last = lines.length;
+    expect(snap.refs.has('e1')).toBe(true);
+    expect(snap.refs.has(`e${last}`)).toBe(false);
+    await expect(s.navClick(`e${last}`)).rejects.toBeInstanceOf(UnknownRefError);
+    expect(capTree('short')).toBe('short');
+    expect(capTree('y'.repeat(40_001))).toBe('');
+  });
+
+  it('a failed navigation leaves no stale refs from the previous page', async () => {
+    const world = newWorld({ 'https://a.example/': { title: '', text: '', tree: '- link [ref=e1]' } });
+    const s = await openFake(world);
+    await s.navigate('https://a.example/');
+    await expect(s.navigate('ftp://x/')).rejects.toBeInstanceOf(SchemeRefusedError);
+    // A scheme refusal happens before anything moves; refs survive it.
+    expect((await s.snapshot()).refs.has('e1')).toBe(true);
+    const failing = s as unknown as { navigate(u: string): Promise<unknown> };
+    world.sites['https://boom.example/'] = { title: '', text: '', tree: '' };
+    const origGoto = world.gotoCalls.push.bind(world.gotoCalls);
+    world.gotoCalls.push = (u: string) => {
+      origGoto(u);
+      if (u === 'https://boom.example/') throw new Error('net::ERR');
+      return world.gotoCalls.length;
+    };
+    await expect(failing.navigate('https://boom.example/')).rejects.toThrow('net::ERR');
+    await expect(s.navClick('e1')).rejects.toBeInstanceOf(UnknownRefError);
   });
 
   it('captcha iframe sets captcha', async () => {

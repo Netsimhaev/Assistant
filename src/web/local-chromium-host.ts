@@ -65,15 +65,18 @@ import {
   type BrowserSession,
   type PageSnapshot,
 } from './browser-host.js';
-import { PAGE_TEXT_MAX_CHARS, REF_SHAPE, isCaptchaFrameUrl, navigateAllows, pageKey, parseRefs, routeAllows } from './page-snapshot.js';
+import { REF_SHAPE, capText, capTitle, capTree, isCaptchaFrameUrl, navigateAllows, pageKey, parseRefs, routeAllows } from './page-snapshot.js';
 
-export { PAGE_TEXT_MAX_CHARS, isCaptchaFrameUrl, parseRefs, routeAllows } from './page-snapshot.js';
+export { PAGE_TEXT_MAX_CHARS, PAGE_TITLE_MAX_CHARS, PAGE_TREE_MAX_CHARS, capTree, isCaptchaFrameUrl, parseRefs, routeAllows } from './page-snapshot.js';
 
 export const VIEWPORT = { width: 1280, height: 900 } as const;
 export const NAV_TIMEOUT_MS = 30_000;
 export const CLICK_TIMEOUT_MS = 10_000;
 export const LAUNCH_TIMEOUT_MS = 30_000;
 export const SCREENSHOT_TIMEOUT_MS = 15_000;
+const BODY_TEXT_TIMEOUT_MS = 5_000;
+/** A page that navigates itself this many times in a row while we read it is given up on. */
+const SNAPSHOT_ATTEMPTS = 3;
 const MAX_SCROLL = 10_000;
 const FRAME_JPEG_QUALITY = 60;
 
@@ -95,8 +98,8 @@ export interface HostPage {
   bodyText(): Promise<string>;
   /** `ariaSnapshot({ mode: 'ai' })`. */
   ariaTree(): Promise<string>;
-  /** URL of every frame plus the `src` of every `<iframe>` element. */
-  frameSources(): Promise<string[]>;
+  /** URL of every frame, from Playwright's frame tree — not from page-world JS. */
+  frameUrls(): Promise<string[]>;
   clickRef(ref: string): Promise<void>;
   /** Wait for whatever the last action started to reach DOMContentLoaded (bounded, never throws). */
   settle(): Promise<void>;
@@ -151,16 +154,31 @@ function wrapPage(page: Page): HostPage {
     },
     url: () => page.url(),
     title: () => page.title(),
-    bodyText: async () => {
-      const text: unknown = await page.evaluate('document.body ? document.body.innerText : ""');
-      return typeof text === 'string' ? text : '';
-    },
+    // Playwright's isolated world: the page's own JS cannot override
+    // `innerText` there. A page without a body reads as empty.
+    bodyText: () => page.locator('body').innerText({ timeout: BODY_TEXT_TIMEOUT_MS }).catch(() => ''),
     ariaTree: () => page.ariaSnapshot({ mode: 'ai' }),
-    frameSources: async () => {
-      const fromFrames = page.frames().map((f) => f.url());
-      const fromTags: unknown = await page.evaluate("Array.from(document.querySelectorAll('iframe')).map((f) => f.src)");
-      const tags = Array.isArray(fromTags) ? fromTags.filter((x): x is string => typeof x === 'string') : [];
-      return [...fromFrames, ...tags];
+    // Playwright's frame tree, plus each child frame element's `src` read
+    // through Playwright's isolated world (an iframe whose load was refused
+    // by the proxy reports an error-page URL, but its `src` still names it).
+    frameUrls: async () => {
+      const frames = page.frames();
+      const srcs = await Promise.all(
+        frames
+          .filter((f) => f.parentFrame() !== null)
+          .map(async (f) => {
+            const el = await f.frameElement().catch(() => null);
+            if (el === null) return null;
+            try {
+              return await el.getAttribute('src');
+            } catch {
+              return null;
+            } finally {
+              await el.dispose().catch(() => undefined);
+            }
+          }),
+      );
+      return [...frames.map((f) => f.url()), ...srcs.filter((x): x is string => x !== null)];
     },
     clickRef: async (ref) => {
       await page.getByRef(ref).click({ timeout: CLICK_TIMEOUT_MS });
@@ -345,30 +363,56 @@ export function createLocalChromiumHost(options: LocalChromiumHostOptions = {}):
       const counted = new Set<string>();
       const visited = new Map<string, string>();
       let lastRefs: ReadonlyMap<string, true> = new Map();
+      /** Set once the run tried to land past `maxPages`: no page is read again. */
+      let exhausted = false;
 
       const usable = () => {
         if (memoryKilled) throw new BrowserMemoryError(capMb);
         if (closed) throw new Error('browser session is closed');
+        if (exhausted) throw new PageCapError(maxPages);
       };
 
-      /** Counts the page the browser is on now; one past the cap throws. */
-      const countLanded = () => {
+      /**
+       * Counts the page the browser is on now. One past the cap exhausts the
+       * session: the page is left for `about:blank`, the refs are dropped,
+       * and every further page call throws `PageCapError` — the over-cap page
+       * is never read.
+       */
+      const countLanded = async () => {
         const key = pageKey(page.url());
         if (counted.has(key)) return;
-        if (counted.size >= maxPages) throw new PageCapError(maxPages);
-        counted.add(key);
+        if (counted.size < maxPages) {
+          counted.add(key);
+          return;
+        }
+        exhausted = true;
+        lastRefs = new Map();
+        await page.goto('about:blank').catch(() => undefined);
+        throw new PageCapError(maxPages);
       };
 
+      /**
+       * Every read counts the page it reads — the page may have navigated
+       * itself, an owner click may have followed a link, a counted URL may
+       * have redirected. The URL is read before and after; a page that moved
+       * in between is counted and read again.
+       */
       const snapshot = async (): Promise<PageSnapshot> => {
         usable();
-        const url = page.url();
-        const [title, rawText, tree, frames] = await Promise.all([page.title(), page.bodyText(), page.ariaTree(), page.frameSources()]);
-        usable();
-        const text = rawText.length > PAGE_TEXT_MAX_CHARS ? rawText.slice(0, PAGE_TEXT_MAX_CHARS) : rawText;
-        const refs = parseRefs(tree);
-        lastRefs = refs;
-        visited.set(url, text);
-        return { url, title, text, tree, refs, captcha: frames.some(isCaptchaFrameUrl) };
+        for (let attempt = 0; attempt < SNAPSHOT_ATTEMPTS; attempt += 1) {
+          const url = page.url();
+          await countLanded();
+          const [rawTitle, rawText, rawTree, frames] = await Promise.all([page.title(), page.bodyText(), page.ariaTree(), page.frameUrls()]);
+          usable();
+          if (pageKey(page.url()) !== pageKey(url)) continue;
+          const tree = capTree(rawTree);
+          const text = capText(rawText);
+          const refs = parseRefs(tree);
+          lastRefs = refs;
+          visited.set(pageKey(url), text);
+          return { url, title: capTitle(rawTitle), text, tree, refs, captcha: frames.some(isCaptchaFrameUrl) };
+        }
+        throw new Error('the page kept navigating while it was being read');
       };
 
       return {
@@ -376,27 +420,29 @@ export function createLocalChromiumHost(options: LocalChromiumHostOptions = {}):
         async navigate(url) {
           usable();
           if (!navigateAllows(url)) throw new SchemeRefusedError(url);
+          lastRefs = new Map();
           const key = pageKey(new URL(url).href);
           if (!counted.has(key) && counted.size >= maxPages) throw new PageCapError(maxPages);
           await page.goto(url);
           usable();
-          countLanded();
+          await countLanded();
           return snapshot();
         },
         snapshot,
         async navClick(ref) {
           usable();
           if (!REF_SHAPE.test(ref) || !lastRefs.has(ref)) throw new UnknownRefError(ref);
+          lastRefs = new Map();
           await page.clickRef(ref);
           await page.settle();
           usable();
-          countLanded();
+          await countLanded();
           return snapshot();
         },
         async screenshot() {
           usable();
           const png = await page.screenshotPng();
-          return { png, url: page.url(), title: await page.title() };
+          return { png, url: page.url(), title: capTitle(await page.title()) };
         },
         async frame() {
           usable();

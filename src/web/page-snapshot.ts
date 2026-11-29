@@ -7,6 +7,29 @@
 
 /** `innerText` of `body` is cut to this many characters. */
 export const PAGE_TEXT_MAX_CHARS = 60_000;
+/** The aria tree is cut at a line boundary at or below this many characters. */
+export const PAGE_TREE_MAX_CHARS = 40_000;
+export const PAGE_TITLE_MAX_CHARS = 500;
+
+export function capText(text: string): string {
+  return text.length > PAGE_TEXT_MAX_CHARS ? text.slice(0, PAGE_TEXT_MAX_CHARS) : text;
+}
+
+export function capTitle(title: string): string {
+  return title.length > PAGE_TITLE_MAX_CHARS ? title.slice(0, PAGE_TITLE_MAX_CHARS) : title;
+}
+
+/**
+ * Whole lines only: a tree longer than the cap keeps the lines that fit
+ * entirely, so a line (and the ref on it) is either fully kept or gone — a
+ * ref that was cut off is not clickable, because refs are parsed from the
+ * kept part only.
+ */
+export function capTree(tree: string): string {
+  if (tree.length <= PAGE_TREE_MAX_CHARS) return tree;
+  const cut = tree.lastIndexOf('\n', PAGE_TREE_MAX_CHARS);
+  return cut === -1 ? '' : tree.slice(0, cut);
+}
 
 /** The schemes the context route lets through. Everything else is aborted (backstop, not the boundary). */
 const ROUTE_SCHEMES: ReadonlySet<string> = new Set(['http:', 'https:', 'data:', 'blob:']);
