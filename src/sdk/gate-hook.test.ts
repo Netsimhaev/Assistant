@@ -559,3 +559,85 @@ describe('what runKnowReader hands the SDK', () => {
     expect(KNOW_READER_MODEL).toBe('haiku');
   });
 });
+
+describe('the research agent (ops.web) through the gate', () => {
+  /** A hook for a research run: no filesystem tool, so no document root. */
+  async function webDecision(bundle: PolicyBundle, toolName: string, toolInput: unknown) {
+    const out = await withBusiness(BUSINESS, (db) => {
+      const hook = createGateHook({
+        agent: 'ops.web',
+        bundle,
+        provenance: 'boss',
+        db,
+        jobId: null,
+        documentRoot: null,
+        counterpartyTags: [],
+        rampLevel: 'draft_only',
+        now: NOON,
+      });
+      return hook(preToolUse(toolName, toolInput));
+    });
+    if (!('hookSpecificOutput' in out) || out.hookSpecificOutput?.hookEventName !== 'PreToolUse') {
+      throw new Error('hook did not return PreToolUse output');
+    }
+    return {
+      decision: out.hookSpecificOutput.permissionDecision,
+      reason: out.hookSpecificOutput.permissionDecisionReason ?? '',
+    };
+  }
+
+  it('an mcp__web__navigate call reaches evaluateToolCall and is allowed', async () => {
+    const bundle = await withBusiness(BUSINESS, (bdb) => installCharter(bdb, buildCharter()));
+    const { decision, reason } = await webDecision(bundle, 'mcp__web__navigate', { url: 'https://example.com/' });
+    expect(decision).toBe('allow');
+    // The reason the hook writes only on a gate allow, naming the internal tool.
+    expect(reason).toBe('policy:ops.web:browser.navigate');
+  });
+
+  it('the kill switch stops an mcp__web__navigate call — proof the gate, not the map, decided', async () => {
+    const bundle = await withBusiness(BUSINESS, (bdb) => installCharter(bdb, buildCharter()));
+    const { trip, release } = await import('../governance/killswitch.js');
+    await withBusiness(BUSINESS, (bdb) => trip(bdb, 'operations', 'p_boss', 'עצירה', { charterVersion: bundle.charterVersion }));
+    try {
+      const { decision, reason } = await webDecision(bundle, 'mcp__web__navigate', { url: 'https://example.com/' });
+      expect(decision).toBe('deny');
+      expect(reason).toContain('kill_switch_active');
+    } finally {
+      await withBusiness(BUSINESS, (bdb) => release(bdb, 'operations', 'p_boss', 'סוף מבחן', { charterVersion: bundle.charterVersion }));
+    }
+  });
+
+  it('denies an mcp__web__fill call the map does not know', async () => {
+    const bundle = await withBusiness(BUSINESS, (bdb) => installCharter(bdb, buildCharter()));
+    const { decision, reason } = await webDecision(bundle, 'mcp__web__fill', { ref: 'e1', value: 'x' });
+    expect(decision).toBe('deny');
+    expect(reason).toContain('sdk_tool_unmapped');
+  });
+
+  it('a null document root is refused for an agent that holds a filesystem tool', async () => {
+    const bundle = await withBusiness(BUSINESS, (bdb) => installCharter(bdb, buildCharter()));
+    await withBusiness(BUSINESS, async (db) => {
+      expect(() =>
+        createGateHook({
+          agent: 'know.reader',
+          bundle,
+          provenance: 'unknown_external',
+          db,
+          jobId: null,
+          documentRoot: null,
+          counterpartyTags: [],
+          rampLevel: 'draft_only',
+        }),
+      ).toThrow(/documentRoot/);
+    });
+  });
+
+  it('a path-scoped call under a null document root is denied, not let through', async () => {
+    const bundle = await withBusiness(BUSINESS, (bdb) => installCharter(bdb, buildCharter()));
+    // An MCP-delivered doc.fetch is path scoped; ops.web may not hold it, but
+    // the path check must deny before the gate is asked at all.
+    const { decision, reason } = await webDecision(bundle, 'mcp__assistant__doc.fetch', { file_path: '/etc/passwd' });
+    expect(decision).toBe('deny');
+    expect(reason).toContain('path_outside_document_root');
+  });
+});

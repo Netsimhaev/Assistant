@@ -24,7 +24,23 @@ import { AGENT_ALLOWLISTS } from '../charter/capabilities.js';
  */
 const SDK_TO_INTERNAL: Record<string, string> = {
   Read: 'doc.fetch',
+  // The research agent's in-process tools (isolated browser part 1, spec
+  // §6.3). `buildResearchMcpServer` registers them on a server named `web`, so
+  // they reach this hook as `mcp__web__<tool>`. Named one by one, never by the
+  // `mcp__web__` prefix: a prefix would pass `mcp__web__fill` straight through
+  // to `browser.fill`, which part 1 holds out of the research agent's reach.
+  mcp__web__search: 'web.search',
+  mcp__web__navigate: 'browser.navigate',
+  mcp__web__snapshot: 'browser.snapshot',
+  mcp__web__nav_click: 'browser.nav_click',
+  mcp__web__screenshot: 'browser.screenshot',
+  mcp__web__request_human: 'browser.request_human',
 };
+
+/** Every SDK name the map translates, sorted — so a test can freeze the whole set. */
+export function mappedSdkTools(): string[] {
+  return Object.keys(SDK_TO_INTERNAL).sort();
+}
 
 /**
  * SDK tools that must never be offered, whatever an allowlist derives.
@@ -101,7 +117,11 @@ export function translateToolName(sdkToolName: string): TranslatedTool | null {
     : undefined;
   return typeof internal !== 'string'
     ? null
-    : { internal, via: 'builtin', pathScoped: PATH_SCOPED_INTERNAL.has(internal) };
+    : {
+        internal,
+        via: sdkToolName.startsWith('mcp__') ? 'mcp' : 'builtin',
+        pathScoped: PATH_SCOPED_INTERNAL.has(internal),
+      };
 }
 
 /**
@@ -117,6 +137,17 @@ export function isPathWithin(candidate: string, root: string): boolean {
   return (
     resolvedPath === resolvedRoot || resolvedPath.startsWith(resolvedRoot + sep)
   );
+}
+
+/**
+ * Does any SDK tool this agent is offered carry a filesystem path?
+ *
+ * The gate hook asks this before accepting a binding with no document root:
+ * an agent with nothing to read from disk has no root to scope, and one that
+ * does must never be built without one.
+ */
+export function agentHoldsPathTool(agent: AgentId): boolean {
+  return sdkToolsFor(agent).some((tool) => translateToolName(tool)?.pathScoped === true);
 }
 
 /** The path argument an SDK read tool carries, if any. */
