@@ -78,6 +78,7 @@ import { closeVerifiedJobs } from './verify.js';
 import { syncMeetings, type MeetingSyncResult } from '../meetings/sync.js';
 import type { CalendarClient } from '../calendar/types.js';
 import { scrubOldMailBodies } from './mail-retention.js';
+import { scrubOldScreenshots, type ScreenshotRetentionResult } from '../web/retention.js';
 import type { CloseVerifiedResult } from './verify.js';
 import type { Runtime } from './runtime.js';
 import type { ResearchRunner } from '../web/runner.js';
@@ -743,6 +744,16 @@ export interface SchedulerPassResult {
    */
   mailRetention: { scrubbed: number } | null;
   mailRetentionError: string | null;
+  /**
+   * The 90-day screenshot retention (`web/retention.ts`), run every pass right
+   * after the mail body retention, for the same reasons: not behind any
+   * switch (a screenshot taken while the browser WAS signed still ages out
+   * after it is revoked), one indexed query that finds nothing on an
+   * installation that never browsed. Null only when it threw —
+   * `screenshotRetentionError` then says why, and the pass goes on.
+   */
+  screenshotRetention: ScreenshotRetentionResult | null;
+  screenshotRetentionError: string | null;
   /**
    * Null under the same switch as `whatsappDoor` above. Run after
    * `closeVerifiedJobs`, not before: a job the door opened and this very pass
@@ -1526,6 +1537,15 @@ export async function schedulerPass(
     mailRetentionError = err instanceof Error ? err.message : String(err);
   }
 
+  // Screenshot retention — see `SchedulerPassResult.screenshotRetention`.
+  let screenshotRetention: ScreenshotRetentionResult | null = null;
+  let screenshotRetentionError: string | null = null;
+  try {
+    screenshotRetention = await stage((db) => scrubOldScreenshots(db, options.now ?? new Date()));
+  } catch (err) {
+    screenshotRetentionError = err instanceof Error ? err.message : String(err);
+  }
+
   // The report, right after `closeVerifiedJobs` — see
   // `SchedulerPassResult.whatsappReport`'s own docblock. Guarded on
   // `whatsappMessenger !== null`: that is `null` both when no gateway is
@@ -1629,6 +1649,8 @@ export async function schedulerPass(
     verified,
     mailRetention,
     mailRetentionError,
+    screenshotRetention,
+    screenshotRetentionError,
     whatsappReport,
     whatsappError,
     autonomy,

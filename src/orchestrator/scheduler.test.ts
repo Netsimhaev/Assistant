@@ -472,6 +472,20 @@ describe('the mail field on SchedulerPassResult', () => {
     expect(rows[0]?.body_text).toBeNull();
   });
 
+  it('deletes a screenshot past its 90 days on every pass (web research retention)', async () => {
+    await install();
+    await testDb().query(
+      `INSERT INTO web_screenshots (business_id, shot_id, run_id, url, title, stored_path, sha256, created_at)
+       VALUES ($1, 'SH-old', 'RUN-x', 'https://a.example/', 't', $2, $3, $4)`,
+      [BUSINESS, `web/${BUSINESS}/RUN-x/SH-old.png`, 'a'.repeat(64), new Date(NOON.getTime() - 91 * 24 * 3600_000).toISOString()],
+    );
+    const pass = await schedulerPass(BUSINESS, { now: NOON, inbox: null, runtime: inert() });
+    expect(pass.screenshotRetention).toEqual({ deleted: 1, filesRemoved: 0, filesSkipped: 0 });
+    expect(pass.screenshotRetentionError).toBeNull();
+    const { rows } = await testDb().query('SELECT 1 FROM web_screenshots WHERE shot_id = $1', ['SH-old']);
+    expect(rows).toHaveLength(0);
+  });
+
   it('polls the connected mailbox and raises the reply card in the same pass', async () => {
     await installMailboxCharter(BUSINESS);
     await withBusiness(BUSINESS, (db) => setCursor(db, { provider: 'google', cursor: 'C-0' }));

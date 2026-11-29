@@ -22,7 +22,7 @@
  * shape check (`isValidBusinessId`) admits neither.
  */
 import { readdir } from 'node:fs/promises';
-import { basename, join, resolve } from 'node:path';
+import { basename, isAbsolute, join, normalize, resolve, sep } from 'node:path';
 import { config } from '../config.js';
 import { isValidBusinessId } from '../db/pool.js';
 
@@ -42,6 +42,22 @@ export function businessDocumentRoot(businessId: string): string {
 /** `<DOCUMENT_ROOT>/web/<businessId>` — screenshots kept by web research (a sibling tree, like `produced`). */
 export function webShotDir(businessId: string): string {
   return join(config.documentRoot, 'web', checkedId(businessId));
+}
+
+/**
+ * The absolute file of a stored screenshot path — `web_screenshots.stored_path`
+ * is relative to `DOCUMENT_ROOT`, `web/<businessId>/<runId>/<shotId>.png` —
+ * or `null` when the path, normalised, is not under `web/<businessId>/`:
+ * absolute, `..`, another business's folder. Every reader of that column
+ * (retention, the dashboard's shot route, the erasure plan) goes through
+ * this, so a corrupt or tampered row is never read, served or unlinked.
+ */
+export function webShotFile(documentRoot: string, businessId: string, storedPath: string): string | null {
+  if (!isValidBusinessId(businessId) || isAbsolute(storedPath)) return null;
+  const normalised = normalize(storedPath);
+  if (normalised.split(sep).includes('..')) return null;
+  if (!normalised.startsWith(join('web', businessId) + sep)) return null;
+  return join(documentRoot, normalised);
 }
 
 /** `<root>/<businessId>` for a server-wide root the caller holds (the inbox root, a test root). */
