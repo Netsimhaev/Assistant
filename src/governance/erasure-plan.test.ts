@@ -2406,6 +2406,38 @@ describe('web research', () => {
     expect(plan.webRunIds).toEqual(['RUN-F']);
   });
 
+  it('a run reached only through its job (not its own text) still brings its screenshot job', async () => {
+    // The job's title names the contact; the run's question and findings do not.
+    const job = await bareJob(`מחקר עבור ${RONIT}`);
+    const shotJob = await bareJob('web-job-shot');
+    await aRun('RUN-J', job, 'מחיר מקרר', { screenshotJobId: shotJob });
+    const plan = await withBusiness(BUSINESS, (bdb) => buildErasurePlan(bdb, { kind: 'contact', identifier: RONIT }));
+    expect(plan.webRunIds).toEqual(['RUN-J']);
+    expect(plan.jobIds).toEqual(expect.arrayContaining([job, shotJob]));
+  });
+
+  it('a kept job keeps its run, and that run does not drag its screenshot job in', async () => {
+    const job = await bareJob(`מחקר שמור עבור ${RONIT}`);
+    const shotJob = await bareJob('web-kept-shot');
+    await aRun('RUN-KJ', job, 'מחיר מקרר', { screenshotJobId: shotJob });
+    await withBusiness(BUSINESS, (bdb) => keepItem(bdb, { kind: 'job', itemId: job, note: 'לשימור' }));
+    const plan = await withBusiness(BUSINESS, (bdb) => buildErasurePlan(bdb, { kind: 'contact', identifier: RONIT }));
+    expect(plan.webRunIds).toEqual([]);
+    expect(plan.jobIds).not.toContain(shotJob);
+  });
+
+  it('discovers a contact named only in the run constraints', async () => {
+    const job = await bareJob('web-c');
+    await testDb().query(
+      `INSERT INTO web_research_runs (business_id, run_id, job_id, question, constraints, max_sites)
+       VALUES ($1, 'RUN-C', $2, 'מחיר מקרר', $3, 3)`,
+      [BUSINESS, job, `רק ספקים ש${RONIT} המליצה עליהם`],
+    );
+    const plan = await withBusiness(BUSINESS, (bdb) => buildErasurePlan(bdb, { kind: 'contact', identifier: RONIT }));
+    expect(plan.jobIds).toContain(job);
+    expect(plan.webRunIds).toEqual(['RUN-C']);
+  });
+
   it('a job the owner kept keeps its run', async () => {
     const job = await bareJob('web-kept');
     await aRun('RUN-K', job, `שאלה על ${RONIT}`);

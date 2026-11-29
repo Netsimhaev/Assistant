@@ -1905,12 +1905,17 @@ export async function buildErasurePlan(
       'event_id',
     )) externalEventIds.add(eventId);
 
-    // Web research (migration 087), by the question and by the findings. A
-    // run brings its job and its screenshot job; the run goes with its job.
+    // Web research (migration 087), by the question, the constraints and the
+    // findings. A run brings its job and its screenshot job; the run goes with
+    // its job. `send_screenshot_to` is a phone number and is not searched
+    // here: it is reached through the run's job, whose bound plan
+    // (`job_plans`, matched above) carries it as `sendScreenshotTo`.
     const webRuns = await db.query<{ job_id: string; screenshot_job_id: string | null }>(
       `SELECT job_id, screenshot_job_id FROM web_research_runs
         WHERE business_id = $1
-          AND (question ILIKE $2 ${LIKE_ESCAPE} OR ${jsonbContentMatches('findings', '$2')})`,
+          AND (question ILIKE $2 ${LIKE_ESCAPE}
+            OR coalesce(constraints, '') ILIKE $2 ${LIKE_ESCAPE}
+            OR ${jsonbContentMatches('findings', '$2')})`,
       [businessId, pattern],
     );
     for (const row of webRuns.rows) {
@@ -2134,6 +2139,27 @@ export async function buildErasurePlan(
   };
   await closeMeetings();
 
+  // Web research runs reached by job membership (a job found for any other
+  // reason — its title, its plan) bring their screenshot job, which carries
+  // the recipient's phone in its plan. A run erases WITH ITS JOB, so a run
+  // whose job the owner kept is not erased and does not drag its screenshot
+  // job in — the same kept-jobs rule `webRunList` applies below. Runs here,
+  // before the job-dependent closures that read the jobs it adds, and once
+  // more in the final pass.
+  const keptJobsForRuns = await keptIds(db, 'job');
+  const closeWebRuns = async (): Promise<void> => {
+    const live = [...jobIds].filter((id) => !keptJobsForRuns.has(id));
+    if (live.length === 0) return;
+    for (const jobId of await idsFrom(
+      db,
+      `SELECT screenshot_job_id AS job_id FROM web_research_runs
+        WHERE business_id = $1 AND job_id = ANY ($2) AND screenshot_job_id IS NOT NULL`,
+      [businessId, live],
+      'job_id',
+    )) jobIds.add(jobId);
+  };
+  await closeWebRuns();
+
   // The task ledger, by job membership, then what every erased item
   // produced. Runs after the mail closure (its jobs can be an item's origin)
   // and BEFORE the job→document and memory closures below, because the
@@ -2288,6 +2314,7 @@ export async function buildErasurePlan(
   // (e.g. an item's origin job); that meeting's reminder job would otherwise
   // never join `jobIds`, and its title and plan carry the client's name.
   await closeMeetings();
+  await closeWebRuns();
 
   // Memories: by subject, by body, by source — and by the jobs above.
   // `jobIds` here is still the pre-exclusion set; see the note at the
