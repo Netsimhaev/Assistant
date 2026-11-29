@@ -296,6 +296,10 @@ const FAILURE_REASON_HE: Readonly<Record<string, string>> = {
   delegation_result_corrupted: 'התשובה שהתקבלה מסוכן אחר הייתה פגומה',
   verification_delegated_again: 'תהליך האימות לא הסתיים כראוי',
   verification_answer_missing: 'לא התקבלה תשובה לבדיקה שהתבצעה',
+  research_not_boss_instruction: 'מחקר באינטרנט מותר רק בהוראה שלך',
+  web_not_connected: 'הדפדפן לא מחובר — אפשר לחבר בעמוד החיבורים',
+  web_research_cap: 'הגעת למכסת המחקרים היומית',
+  web_research_disabled: 'המחקר באינטרנט כבוי בעסק הזה',
   local_tool_bad_input: 'הנתונים שהועברו לפעולה לא היו תקינים',
 
   // The one wired outbound adapter's own eight codes (adapters/mail.ts).

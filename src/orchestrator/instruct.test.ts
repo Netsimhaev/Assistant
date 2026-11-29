@@ -15,6 +15,8 @@ import type { Plan } from '../domain/plan.js';
 import { buildPlannerPrompt, type PlanRequest } from '../sdk/planner.js';
 import { createLedgerItem } from '../ledger/store.js';
 import { runDueJobs } from './run-due.js';
+import { upsertBinding } from './bindings.js';
+import { waStepProblem } from './whatsapp-recipient.js';
 import { crmConnection, crmFixture } from '../test/external-fixtures.js';
 
 const BUSINESS = 'test-business';
@@ -1806,5 +1808,103 @@ describe('runInstruction — external-system steps', () => {
     expect(result.reason).toContain('התוכנית כוללת בקשה למערכת חיצונית שאינה תקינה');
     const { rows } = await testDb().query(`SELECT 1 FROM instruction_confirmations`);
     expect(rows).toHaveLength(0);
+  });
+});
+
+describe('web.research at the door', () => {
+  const WEB_CONNECTION: CharterConnection = {
+    system: 'web',
+    label: 'דפדפן מבודד',
+    channel: 'browser',
+    serves: ['web.research'],
+    target: null,
+    subprocessor: null,
+  };
+
+  beforeEach(async () => {
+    await resetDatabase();
+  });
+
+  async function signWeb(live = true): Promise<void> {
+    await withBusiness(BUSINESS, (bdb) =>
+      installCharter(bdb, buildCharter({ connections: [MAIL_CONNECTION, WEB_CONNECTION] })),
+    );
+    if (live) {
+      await withBusiness(BUSINESS, (db) =>
+        upsertBinding(
+          db,
+          { system: 'web', status: 'live', endpoint: null, credentialRef: null, provider: null, lastOkAt: null, lastError: null },
+          { by: 'test' },
+        ),
+      );
+    }
+  }
+
+  function researchStep(input: Record<string, unknown>, id = 's1') {
+    return {
+      id,
+      agent: 'ops.web' as const,
+      intent: 'לברר באינטרנט',
+      toolName: 'web.research',
+      input,
+      dependsOn: [],
+      expectedActionClass: null,
+    };
+  }
+
+  function researchPlan(input: Record<string, unknown>): Plan {
+    return { goal: 'מחקר', assumptions: [], clarifyingQuestion: null, estimatedCostMinor: 0, steps: [researchStep(input)] };
+  }
+
+  const door = (text: string, plan: Plan) =>
+    withBusiness(BUSINESS, (db) =>
+      runInstruction(db, { text }, { textOrigin: 'typed', channel: 'dashboard', planner: async () => ({ status: 'planned', plan }) }),
+    );
+
+  it('plans a lone web.research once the browser is signed (control for the refusals below)', async () => {
+    await signWeb();
+    const result = await door('תמצאי לי טיסה לבייג׳ינג', researchPlan({ question: 'טיסה לבייג׳ינג' }));
+    expect(result.status).toBe('planned');
+  });
+
+  it('refuses web.research when the browser is not signed', async () => {
+    await signWeb(false);
+    const result = await door('תמצאי לי טיסה לבייג׳ינג', researchPlan({ question: 'טיסה לבייג׳ינג' }));
+    expect(result).toEqual({ status: 'refused', reason: 'הדפדפן לא מחובר — אפשר לחבר בעמוד החיבורים' });
+  });
+
+  it('planAndCheck refuses web.research beside another step', async () => {
+    await signWeb();
+    const plan = researchPlan({ question: 'טיסה לבייג׳ינג' });
+    plan.steps.push({ ...mailPlan('dana@example.com').steps[0]!, id: 's2' });
+    const result = await door('תמצאי טיסה ותשלחי לדנה', plan);
+    expect(result).toEqual({ status: 'refused', reason: 'מחקר באינטרנט חייב להיות הצעד היחיד' });
+  });
+
+  it('refuses a web.research payload the handler would refuse', async () => {
+    await signWeb();
+    const result = await door('תמצאי לי טיסה', researchPlan({ question: '' }));
+    expect(result.status).toBe('refused');
+    expect(JSON.stringify(result)).toContain('בקשת מחקר');
+  });
+
+  it('planAndCheck refuses a sendScreenshotTo number that was not typed or saved', async () => {
+    await signWeb();
+    const plan = researchPlan({ question: 'טיסה לבייג׳ינג', sendScreenshotTo: '+972521234567' });
+    const result = await door('תמצאי לי טיסה ותשלחי צילומים', plan);
+    expect(result.status).toBe('refused');
+    // The refusal is waStepProblem's own sentence for an unauthorised recipient.
+    const probe = await withBusiness(BUSINESS, (db) =>
+      waStepProblem(
+        db,
+        { ...researchStep({}), toolName: 'wa.send_message', input: { to: '+972521234567', body: '' } },
+        { text: 'תמצאי לי טיסה ותשלחי צילומים', textOrigin: 'typed' },
+      ),
+    );
+    expect(probe).not.toBeNull();
+    expect(result).toEqual({ status: 'refused', reason: probe!.reason });
+    // Control: the same number TYPED in the instruction is allowed.
+    const typed = await door('תמצאי לי טיסה ותשלחי צילומים ל-+972521234567', plan);
+    expect(typed.status).toBe('planned');
   });
 });

@@ -105,6 +105,9 @@ import { createProduction, type ProductionDestination } from '../production/stor
 import { PRODUCTION_TOOLS_MISSING_REASON } from '../production/render-error.js';
 import { authorisedRecipients } from '../governance/typed-recipients.js';
 import { toOneLine } from '../util/bidi.js';
+import { WebResearchInput } from '../web/research-input.js';
+import { webSigned } from '../web/signature.js';
+import { createRun, runsToday } from '../web/store.js';
 import type { Runtime } from './runtime.js';
 import { localParts, localToInstant } from '../util/local-time.js';
 import { capFor, loadRuntimeSettings } from '../tenancy/runtime-settings.js';
@@ -435,6 +438,30 @@ export async function assertProductionWriter(db: BusinessDb, jobId: string): Pro
     throw new StepChannelError(
       'production_not_boss_instruction',
       `document production is only for a job opened by the owner's instruction (job ${jobId})`,
+      false,
+    );
+  }
+}
+
+/**
+ * `web.research`'s boundary, the same SQL as `assertProductionWriter`: stored
+ * `jobs.provenance = 'boss'` AND a `boss_instructions` row, read from the
+ * database, never from the payload. A mail, a document or the conductor
+ * cannot start a browsing run. Runs before the payload is parsed.
+ */
+export async function assertResearchWriter(db: BusinessDb, jobId: string): Promise<void> {
+  const { rows } = await db.query<{ ok: boolean }>(
+    `SELECT (j.provenance = 'boss'
+             AND EXISTS (SELECT 1 FROM boss_instructions i
+                          WHERE i.business_id = j.business_id AND i.job_id = j.job_id)) AS ok
+       FROM jobs j
+      WHERE j.business_id = $1 AND j.job_id = $2`,
+    [db.businessId, jobId],
+  );
+  if (rows[0]?.ok !== true) {
+    throw new StepChannelError(
+      'research_not_boss_instruction',
+      `web research is only for a job opened by the owner's instruction (job ${jobId})`,
       false,
     );
   }
@@ -850,6 +877,39 @@ const HANDLERS: Record<string, LocalHandler> = {
       return id;
     });
     return { performed: true, parked: true, productionId };
+  },
+
+  /**
+   * `web.research` (isolated browser, part 1). In order:
+   * `assertResearchWriter` (before the payload is parsed), the payload, the
+   * signed + live `web` connection, the daily cap (`webResearchPerDay`;
+   * 0 = off), and only then a `queued` run row. The research itself runs in
+   * the scheduler's background loop, not here — this step only schedules it.
+   */
+  'web.research': async (input, ctx) => {
+    const db = ctx.db;
+    await assertResearchWriter(db, ctx.jobId);
+    const parsed = parseOrFail(WebResearchInput, input, 'web.research');
+    if (!(await webSigned(db))) {
+      throw new StepChannelError('web_not_connected', 'the browser connection is not signed and live', false);
+    }
+    const cap = capFor(await loadRuntimeSettings(db), 'webResearchPerDay');
+    if (cap === 0) {
+      throw new StepChannelError('web_research_disabled', 'web research is switched off for this business', false);
+    }
+    const active = await loadActiveCharter(db);
+    if (active === null) throw new Error(`runLocalTool: web.research needs an active charter (${db.businessId})`);
+    if ((await runsToday(db, active.charter.identity.timezone)) >= cap) {
+      throw new StepChannelError('web_research_cap', `the daily web research cap (${cap}) is reached`, false);
+    }
+    const run = await createRun(db, {
+      jobId: ctx.jobId,
+      question: parsed.question,
+      constraints: parsed.constraints ?? null,
+      maxSites: parsed.maxSites,
+      sendScreenshotTo: parsed.sendScreenshotTo ?? null,
+    });
+    return { performed: true, runId: run.runId };
   },
 
   /**
@@ -1402,6 +1462,14 @@ export const LOCAL_TOOL_CONTRACTS: readonly { toolName: string; payload: string 
       '"sourceHints": מילים שבהן בעל העסק תיאר מסמך מקור, למשל "המחירון של אלפא" (רשות)}` — ' +
       'צעד יחיד בתוכנית שמבקשת מסמך. הוא רק מתזמן הפקה; המסמך נוצר, נבדק ומוצג לבעל העסק בכרטיס, ' +
       'ושום דבר לא נשלח או נשמר בלי אישורו.',
+  },
+  {
+    toolName: 'web.research',
+    payload:
+      '`{"question": מה לברר באינטרנט (עד 1000 תווים), "constraints": מגבלות כמו תאריכים או תקציב (רשות), ' +
+      '"maxSites": כמה אתרים לכל היותר, 1 עד 10 (רשות), "sendScreenshotTo": מספר וואטסאפ שאליו יישלחו צילומי המסך ' +
+      '(רשות, רק איש קשר ששמר בעל העסק או מספר שהקליד בהוראה)}` — צעד יחיד בתוכנית. ' +
+      'הוא רק מתזמן מחקר ברקע; הממצאים מגיעים לבעל העסק אחר כך, ושום דבר לא נקנה או נשלח.',
   },
   {
     toolName: 'doc.fetch',

@@ -1174,6 +1174,16 @@ describe('failedText', () => {
     expect(failedText('delegation_refused:not_permitted — she said no')).not.toContain('she said no');
   });
 
+  it('maps the web.research refusals to their own Hebrew sentence', () => {
+    const codes = ['research_not_boss_instruction', 'web_not_connected', 'web_research_cap', 'web_research_disabled'];
+    const texts = codes.map((code) => failedText(`${code} — x`));
+    for (const text of texts) {
+      expect(text).not.toBe(FAILED_GENERIC_TEXT);
+      expect(text).toMatch(/[א-ת]/);
+    }
+    expect(new Set(texts).size).toBe(codes.length);
+  });
+
   it('maps the one wired adapter’s own codes', () => {
     expect(failedText('no_recipient — אין נמען')).toContain('כתובת תקינה');
     expect(failedText('delivery_unknown — ambiguous')).toContain('לאשר אם ההודעה');

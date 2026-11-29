@@ -29,6 +29,9 @@ import {
 } from './local-tools.js';
 import { READ_ONLY_TOOLS, classifiedToolNames, isOutbound } from '../policy/classify.js';
 import { StepChannelError } from './step-error.js';
+import { upsertBinding } from './bindings.js';
+import { saveInstruction } from '../governance/instructions.js';
+import { saveRuntimeSettings } from '../tenancy/runtime-settings.js';
 import type { TrustLevel } from '../domain/trust.js';
 
 const BUSINESS = 'test-business';
@@ -1339,5 +1342,118 @@ describe('the local tool executor', () => {
       );
       expect(rows[0]?.n).toBe(1);
     });
+  });
+});
+
+describe('web.research', () => {
+  const WEB = {
+    system: 'web',
+    label: 'דפדפן מבודד',
+    channel: 'browser' as const,
+    serves: ['web.research'],
+    target: null,
+    subprocessor: null,
+  };
+  const INPUT = { question: 'טיסה זולה לבייג׳ינג', maxSites: 4 };
+
+  beforeEach(async () => {
+    await resetDatabase();
+  });
+
+  async function setup(o: { instruction?: boolean; provenance?: TrustLevel; signed?: boolean; live?: boolean } = {}): Promise<string> {
+    const { instruction = true, provenance = 'boss', signed = true, live = true } = o;
+    const bundle = await withBusiness(BUSINESS, (db) =>
+      installCharter(db, buildCharter({ version: `wr-${ulid()}`, connections: signed ? [WEB] : [] })),
+    );
+    if (live) {
+      await withBusiness(BUSINESS, (db) =>
+        upsertBinding(
+          db,
+          { system: 'web', status: 'live', endpoint: null, credentialRef: null, provider: null, lastOkAt: null, lastError: null },
+          { by: 'test' },
+        ),
+      );
+    }
+    const job = await withBusiness(BUSINESS, (db) =>
+      createJob(db, { charterVersion: bundle.charterVersion, provenance, title: 'research' }),
+    );
+    if (instruction) {
+      await withBusiness(BUSINESS, (db) => saveInstruction(db, { jobId: job.jobId, text: 'תמצאי לי טיסה', textOrigin: 'typed' }));
+    }
+    return job.jobId;
+  }
+
+  const run = (jobId: string, input: Record<string, unknown> = INPUT) =>
+    withBusiness(BUSINESS, (db) => runLocalTool('web.research', input, { jobId, db }));
+
+  async function runCount(): Promise<number> {
+    const { rows } = await testDb().query<{ n: number }>(`SELECT count(*)::int AS n FROM web_research_runs`);
+    return rows[0]?.n ?? 0;
+  }
+
+  it('refuses a job without boss_instructions before parsing', async () => {
+    const jobId = await setup({ instruction: false });
+    // An invalid payload: were it parsed first, the code would be local_tool_bad_input.
+    await expect(run(jobId, { nonsense: true })).rejects.toMatchObject({ code: 'research_not_boss_instruction', retryable: false });
+    // Control: a boss job WITH an instruction gets past the writer check (and then fails on the payload).
+    await resetDatabase();
+    const ok = await setup();
+    await expect(run(ok, { nonsense: true })).rejects.toMatchObject({ code: 'local_tool_bad_input' });
+    expect(await runCount()).toBe(0);
+  });
+
+  it('refuses a non-boss job even with an instruction row', async () => {
+    const jobId = await setup({ provenance: 'unknown_external' });
+    await expect(run(jobId)).rejects.toMatchObject({ code: 'research_not_boss_instruction' });
+  });
+
+  it('refuses when web is not signed', async () => {
+    const jobId = await setup({ signed: false });
+    await expect(run(jobId)).rejects.toMatchObject({ code: 'web_not_connected', retryable: false });
+    expect(await runCount()).toBe(0);
+  });
+
+  it('refuses when signed but the binding is not live', async () => {
+    const jobId = await setup({ live: false });
+    await expect(run(jobId)).rejects.toMatchObject({ code: 'web_not_connected' });
+  });
+
+  it('opens a queued run', async () => {
+    const jobId = await setup();
+    const out = await run(jobId, { ...INPUT, constraints: 'עד 3000 ש״ח' });
+    expect(out['performed']).toBe(true);
+    const { rows } = await testDb().query<{ run_id: string; state: string; max_sites: number; constraints: string; job_id: string }>(
+      `SELECT run_id, state, max_sites, constraints, job_id FROM web_research_runs`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ run_id: out['runId'], state: 'queued', max_sites: 4, constraints: 'עד 3000 ש״ח', job_id: jobId });
+  });
+
+  it('defaults maxSites to 6', async () => {
+    const jobId = await setup();
+    await run(jobId, { question: 'מה זה' });
+    const { rows } = await testDb().query<{ max_sites: number }>(`SELECT max_sites FROM web_research_runs`);
+    expect(rows[0]?.max_sites).toBe(6);
+  });
+
+  it('refuses over the daily cap', async () => {
+    const jobId = await setup();
+    await withBusiness(BUSINESS, (db) => saveRuntimeSettings(db, { caps: { webResearchPerDay: 2 } }));
+    await run(jobId);
+    await run(jobId);
+    await expect(run(jobId)).rejects.toMatchObject({ code: 'web_research_cap', retryable: false });
+    expect(await runCount()).toBe(2);
+  });
+
+  it('cap 0 is disabled', async () => {
+    const jobId = await setup();
+    await withBusiness(BUSINESS, (db) => saveRuntimeSettings(db, { caps: { webResearchPerDay: 0 } }));
+    await expect(run(jobId)).rejects.toMatchObject({ code: 'web_research_disabled' });
+    expect(await runCount()).toBe(0);
+  });
+
+  it('is a handler with a contract', () => {
+    expect(implementedLocalTools()).toContain('web.research');
+    expect(LOCAL_TOOL_CONTRACTS.map((c) => c.toolName)).toContain('web.research');
   });
 });

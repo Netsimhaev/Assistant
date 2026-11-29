@@ -113,6 +113,8 @@ import { recallForPlanning } from '../memory/recall-planning.js';
 import { classifyAction } from '../policy/classify.js';
 import { readEmails, readPhones } from '../policy/facts.js';
 import { listManagedContacts } from '../business/settings-contacts.js';
+import { WebResearchInput } from '../web/research-input.js';
+import { webSigned } from '../web/signature.js';
 import { waRecipientNote, waRecipientSource, waStepProblem } from './whatsapp-recipient.js';
 import type { WhatsAppEchoContext } from './command-echo.js';
 import { stripBidiControls, toOneLine } from '../util/bidi.js';
@@ -832,6 +834,9 @@ async function planAndCheck(
     const whatsapp = await whatsAppStepProblem(door, step);
     if (whatsapp !== null) return { kind: 'refused', ...whatsapp };
 
+    const research = await webResearchProblem(door, plan, step);
+    if (research !== null) return { kind: 'refused', ...research };
+
     // Spec §4.2: a plan that produces a document does ONLY that. The
     // production job is parked and closed by the production loop, the card is
     // its report, and delivery is a separate approved job — a second step
@@ -859,6 +864,49 @@ async function planAndCheck(
   }
 
   return { kind: 'plan', plan };
+}
+
+/**
+ * `web.research` (isolated browser): the only step in its plan, the browser
+ * signed and live, and `sendScreenshotTo` — if any — a number the owner may
+ * message (checked by `waStepProblem` on a synthetic `wa.send_message`, the
+ * very rule that guards an owner-ordered WhatsApp send). Null when fine.
+ */
+async function webResearchProblem(
+  door: DoorContext,
+  plan: Plan,
+  step: Plan['steps'][number],
+): Promise<{ reason: string; audit: string } | null> {
+  if (step.toolName !== 'web.research') return null;
+  if (plan.steps.length !== 1) {
+    return {
+      reason: 'מחקר באינטרנט חייב להיות הצעד היחיד',
+      audit: `instruction door: step ${step.id} web.research beside ${plan.steps.length - 1} other step(s)`,
+    };
+  }
+  const parsed = WebResearchInput.safeParse(step.input);
+  if (!parsed.success) {
+    return {
+      reason: 'התוכנית כוללת בקשת מחקר שאינה תקינה, ולכן לא רצה.',
+      audit: `instruction door: step ${step.id} web.research invalid (${parsed.error.issues[0]?.message ?? 'schema'})`,
+    };
+  }
+  if (!(await webSigned(door.db))) {
+    return {
+      reason: 'הדפדפן לא מחובר — אפשר לחבר בעמוד החיבורים',
+      audit: `instruction door: step ${step.id} web.research without a signed browser connection`,
+    };
+  }
+  if (parsed.data.sendScreenshotTo !== undefined) {
+    const synthetic: Plan['steps'][number] = {
+      ...step,
+      toolName: 'wa.send_message',
+      input: { to: parsed.data.sendScreenshotTo, body: '' },
+    };
+    const problem = await waStepProblem(door.db, synthetic, { text: door.instruction.text, textOrigin: door.textOrigin });
+    if (problem !== null) return { reason: problem.reason, audit: `instruction door: ${problem.audit}` };
+  }
+  return null;
 }
 
 /**
