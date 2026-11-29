@@ -1,6 +1,6 @@
-import { afterAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { isAbsolute, join } from 'node:path';
-import { mkdir, mkdtemp, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { ulid } from 'ulid';
 import { config } from '../config.js';
@@ -2294,8 +2294,21 @@ describe('WhatsApp contact suggestions (migration 086)', () => {
  * preview says so.
  */
 describe('web research', () => {
+  // The screenshots these tests write live under the real DOCUMENT_ROOT; a
+  // file left there blocks `createBusiness` for the id in every later suite.
+  const STRAY = join('produced', 'web-research-erasure-stray.png');
+  const cleanFiles = async (): Promise<void> => {
+    await rm(join(config.documentRoot, 'web', BUSINESS), { recursive: true, force: true });
+    await rm(join(config.documentRoot, STRAY), { force: true });
+  };
+
   beforeEach(async () => {
     await resetDatabase();
+    await cleanFiles();
+  });
+
+  afterEach(async () => {
+    await cleanFiles();
   });
 
   afterAll(async () => {
@@ -2417,7 +2430,7 @@ describe('web research', () => {
   it('a screenshot path outside web/<businessId>/ goes to filesNotDeleted, never filePaths', async () => {
     const job = await bareJob('web-stray');
     await aRun('RUN-S', job, `על ${RONIT}`);
-    const stray = await aShot('SH-S', 'RUN-S', join('produced', 'elsewhere.png'));
+    const stray = await aShot('SH-S', 'RUN-S', STRAY);
     const plan = await withBusiness(BUSINESS, (bdb) => buildErasurePlan(bdb, { kind: 'contact', identifier: RONIT }));
     expect(plan.filePaths).not.toContain(stray);
     expect(plan.filesNotDeleted).toContain(stray);

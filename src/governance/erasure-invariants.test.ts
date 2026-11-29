@@ -1,5 +1,5 @@
-import { afterAll, beforeEach, describe, expect, it } from 'vitest';
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { config } from '../config.js';
 import { join } from 'node:path';
 import { closePool, withBusiness } from '../db/pool.js';
@@ -54,6 +54,12 @@ const SURVIVES: readonly string[] = [
 describe('what an erasure leaves behind', () => {
   beforeEach(async () => {
     await resetDatabase();
+  });
+
+  // The probe sweep writes a screenshot under the real DOCUMENT_ROOT; one left
+  // behind (a failed run) would block createBusiness for the id later.
+  afterEach(async () => {
+    await rm(join(config.documentRoot, 'web', BUSINESS), { recursive: true, force: true });
   });
 
   afterAll(async () => {

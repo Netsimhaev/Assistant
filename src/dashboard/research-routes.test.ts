@@ -80,6 +80,7 @@ afterEach(async () => {
   }
   await rm(webShotDir(BUSINESS), { recursive: true, force: true });
   await rm(webShotDir(OTHER), { recursive: true, force: true });
+  await rm(join(config.documentRoot, BUSINESS, 'stray.png'), { force: true });
 });
 afterAll(async () => {
   await closePool();
@@ -204,6 +205,5 @@ describe('GET /research/shot/:shotId', () => {
     expect((await get(base, cookie, `/research/shot/${otherShot}`)).status).toBe(404);
     expect((await get(base, cookie, '/research/shot/NOPE')).status).toBe(404);
     expect((await get(base, cookie, '/research/shot/SHOT-out')).status).toBe(404);
-    await rm(outside, { force: true });
   });
 });
