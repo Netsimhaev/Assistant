@@ -55,6 +55,11 @@ import {
   EXTERNAL_EVENTS_ERASED_PREDICATE,
   EXTERNAL_LEARNING_JOBS_ERASED_PREDICATE,
   EXTERNAL_READS_ERASED_PREDICATE,
+  WEB_LIVE_COMMANDS_ERASED_PREDICATE,
+  WEB_LIVE_FRAMES_ERASED_PREDICATE,
+  WEB_RESEARCH_RUNS_ERASED_PREDICATE,
+  WEB_RUN_LIVE_CONDITION,
+  WEB_SCREENSHOTS_ERASED_PREDICATE,
   LEARNING_JOB_OPEN_CONDITION,
   PRODUCTION_LIVE_CONDITION,
   CHARTER_INTERVIEW_DRAFTS_ERASED_PREDICATE,
@@ -197,7 +202,7 @@ export async function executeErasure(
 
   const {
     jobIds, documentIds, memoryIds, digestIds, draftIds, mailIds, ledgerItemIds, ledgerRuleIds, productionIds,
-    colleagueIds, setupPackageMatched, externalEventIds, contactSuggestionIds,
+    colleagueIds, setupPackageMatched, externalEventIds, contactSuggestionIds, webRunIds,
   } = plan;
   const results: ErasureItem[] = [];
   await transaction(db, async (client) => {
@@ -329,6 +334,27 @@ export async function executeErasure(
         throw new ErasureRefusedError(
           raced
             .map((row) => `כרטיס המסמך ${row.card_id} אושר מאז שהתצוגה המקדימה הוכנה; המחיקה בוטלה.`)
+            .join(' · '),
+        );
+      }
+    }
+
+    // The same re-check for a web research run: one the browser picked up (or
+    // that went back to waiting on the owner) since the preview would go on
+    // writing screenshots and findings under rows this transaction deletes
+    // (`WEB_RUN_LIVE_CONDITION`, the predicate the preview's refusal used).
+    // `FOR UPDATE` also holds off a runner's claim until the commit.
+    if (webRunIds.length > 0) {
+      const { rows: liveRuns } = await client.query<{ run_id: string }>(
+        `SELECT run_id FROM web_research_runs
+          WHERE ${WEB_RESEARCH_RUNS_ERASED_PREDICATE} AND ${WEB_RUN_LIVE_CONDITION}
+          FOR UPDATE`,
+        [businessId, webRunIds],
+      );
+      if (liveRuns.length > 0) {
+        throw new ErasureRefusedError(
+          liveRuns
+            .map((row) => `החיפוש באינטרנט ${row.run_id} חזר לעבודה מאז שהתצוגה המקדימה הוכנה; המחיקה בוטלה.`)
             .join(' · '),
         );
       }
@@ -597,6 +623,30 @@ export async function executeErasure(
       'external_learning_jobs',
       `DELETE FROM external_learning_jobs WHERE ${EXTERNAL_LEARNING_JOBS_ERASED_PREDICATE}`,
       [businessId, jobIds],
+    );
+    // Web research (migration 087): child before parent. No foreign keys, so
+    // no cascade runs ahead of these; the order keeps each row count honest
+    // if one is ever added. Same predicates, same parameters, as `countItems`.
+    // What the sites and the search provider hold is never touched.
+    await del(
+      'web_live_commands',
+      `DELETE FROM web_live_commands WHERE ${WEB_LIVE_COMMANDS_ERASED_PREDICATE}`,
+      [businessId, webRunIds],
+    );
+    await del(
+      'web_live_frames',
+      `DELETE FROM web_live_frames WHERE ${WEB_LIVE_FRAMES_ERASED_PREDICATE}`,
+      [businessId, webRunIds],
+    );
+    await del(
+      'web_screenshots',
+      `DELETE FROM web_screenshots WHERE ${WEB_SCREENSHOTS_ERASED_PREDICATE}`,
+      [businessId, webRunIds],
+    );
+    await del(
+      'web_research_runs',
+      `DELETE FROM web_research_runs WHERE ${WEB_RESEARCH_RUNS_ERASED_PREDICATE}`,
+      [businessId, webRunIds],
     );
     await del('job_plans', 'DELETE FROM job_plans WHERE business_id=$1 AND job_id = ANY($2)', [businessId, jobIds]);
     await del('job_authorizations', 'DELETE FROM job_authorizations WHERE business_id=$1 AND job_id = ANY($2)', [businessId, jobIds]);

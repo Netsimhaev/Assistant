@@ -1690,6 +1690,10 @@ export const TABLE_LABELS: Record<string, string> = {
   external_reads: 'נתונים שנקראו ממערכות חיצוניות',
   external_events: 'אירועים ממערכות חיצוניות',
   external_learning_jobs: 'רישומי למידה ממערכות חיצוניות',
+  web_research_runs: 'חיפושים באינטרנט',
+  web_screenshots: 'צילומי מסך מחיפושים באינטרנט',
+  web_live_frames: 'תמונות מהצפייה החיה',
+  web_live_commands: 'פקודות מהצפייה החיה',
   // Migration 083: WhatsApp conversations with clients and suppliers.
   contact_conversations: 'שיחות וואטסאפ עם אנשי קשר',
   contact_reply_decisions: 'הכרעות על תשובות לאנשי קשר',
@@ -1971,6 +1975,17 @@ function externalSystemsKeptSection(labels: readonly string[]): string {
 export const EXTERNAL_RECORD_MAY_RETURN_NOTE =
   'אם המערכת עדיין מחזיקה את הרשומה ותשנה אותה, היא עלולה להגיע שוב בסריקה או בהתראה';
 
+/**
+ * Told whenever the erasure reaches a web research run (`plan.webRunIds`):
+ * what the sites and the search provider received — the pages fetched, the
+ * queries sent — is not deleted; this erasure has no client for either.
+ */
+export const WEB_RESEARCH_KEPT_NOTE = 'מה שנמצא באתרים ואצל ספק החיפוש — לא נמחק';
+
+function webResearchKeptSection(runIds: readonly string[]): string {
+  return runIds.length === 0 ? '' : `<p class="muted">${esc(WEB_RESEARCH_KEPT_NOTE)}</p>`;
+}
+
 /** The contact's name sits in a WhatsApp reply topic the owner defined (even a retired one): told, never edited. */
 function topicNoticeSection(mentioned: boolean): string {
   if (!mentioned) return '';
@@ -2065,10 +2080,11 @@ export function renderErasure(model: ErasureViewModel): string {
      ${savedCopiesSection(plan.savedCopies)}
      ${calendarEventsKeptSection(plan.calendarEventsKept, model.timeZone ?? null)}
      ${externalSystemsKeptSection(plan.externalSystemsKept)}
+     ${webResearchKeptSection(plan.webRunIds)}
      ${descriptionNoticeSection(plan.descriptionMentionsContact)}
      ${topicNoticeSection(plan.topicMentionsContact)}
      ${plan.filesNotDeleted.length > 0
-       ? `<p class="error">${plan.filesNotDeleted.length} קבצים שנרשמו להפקה נמצאים מחוץ לתיקיית ההפקה שלה, ולכן לא יימחקו:</p><ul>${plan.filesNotDeleted.map((path) => `<li>${escLabel(path)}</li>`).join('')}</ul>`
+       ? `<p class="error">${plan.filesNotDeleted.length} קבצים שנרשמו נמצאים מחוץ לתיקייה שלהם (תיקיית ההפקה או תיקיית צילומי המסך), ולכן לא יימחקו:</p><ul>${plan.filesNotDeleted.map((path) => `<li>${escLabel(path)}</li>`).join('')}</ul>`
        : ''}
      ${kept === '' ? '' : `<h2>יישמרו לפי הוראתך</h2><ul>${kept}</ul>`}
      ${excludable}

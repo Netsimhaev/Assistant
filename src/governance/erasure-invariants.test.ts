@@ -1,5 +1,6 @@
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
-import { readdir, readFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { config } from '../config.js';
 import { join } from 'node:path';
 import { closePool, withBusiness } from '../db/pool.js';
 import { resetDatabase, testDb } from '../test/db.js';
@@ -181,14 +182,21 @@ describe('what an erasure leaves behind', () => {
    * description written from senders' summaries, seeded on a suggestion whose
    * decision ids point at nothing, so only its own payload can bring it in.
    *
-   * **This "twelve, then thirteen, then fourteen, then sixteen, then seventeen, then eighteen, then nineteen, then twenty, then twenty-one, then twenty-two, then twenty-three, then twenty-five, then twenty-six, then twenty-seven, then twenty-eight" count is spec §5.1's own
+   * **A twenty-ninth: web research (migration 087)** —
+   * `web_research_runs.question` and `findings`, each seeded on its own
+   * nameless job, so only that run's own question (or findings) can bring the
+   * job in; the run goes with its job, and its screenshot (url, title, file)
+   * and live rows with the run — asserted gone directly. What the sites and
+   * the search provider hold is never deleted, and the preview says so.
+   *
+   * **This "twelve, then thirteen, then fourteen, then sixteen, then seventeen, then eighteen, then nineteen, then twenty, then twenty-one, then twenty-two, then twenty-three, then twenty-five, then twenty-six, then twenty-seven, then twenty-eight, then twenty-nine" count is spec §5.1's own
    * original content-store enumeration, growing as new content-bearing
    * tables were added to it — it is a DIFFERENT number from "how many
-   * tables `countItems`/the executor each name today" (45 since migration 086 added `contact_suggestions` to migration 085's `contact_card_context` and `contact_auto_clearances` and migration 083's `contact_conversations`, `contact_reply_decisions` and `contact_documents`; CLAUDE.md states
+   * tables `countItems`/the executor each name today" (49 since migration 087 added `web_research_runs`, `web_screenshots`, `web_live_frames` and `web_live_commands` to migration 086's `contact_suggestions`, migration 085's `contact_card_context` and `contact_auto_clearances` and migration 083's `contact_conversations`, `contact_reply_decisions` and `contact_documents`; CLAUDE.md states
    * that figure, because it is the one a reader can grep `erasure-plan.ts`
    * and count directly). The two will not generally match: this file's
    * count tracks a design document's own enumeration of content-bearing
-   * stores, while the 45 also includes tables scrubbed as a consequence of
+   * stores, while the 49 also includes tables scrubbed as a consequence of
    * a kept-vs-erased JOB rather than discovered as a content store in their
    * own right (`jobs`, `job_steps`, `job_step_results`), and counts a table
    * once per table name regardless of how many `action`s `countItems` runs
@@ -849,7 +857,63 @@ describe('what an erasure leaves behind', () => {
       ],
     );
 
+    // --- Migration 087: web research. -------------------------------------
+    //
+    // Two runs, each on a nameless job only its OWN text can bring in: one
+    // naming the probe in the question, one only in the findings. The first
+    // carries a screenshot (with its file) and live rows — none of them
+    // name the probe, so they are asserted gone directly below.
+    const webQuestionJob = await withBusiness(BUSINESS, (db) => createJob(db, {
+      charterVersion: bundle.charterVersion,
+      provenance: 'boss',
+      title: 'חיפוש באינטרנט',
+    }));
+    const webFindingsJob = await withBusiness(BUSINESS, (db) => createJob(db, {
+      charterVersion: bundle.charterVersion,
+      provenance: 'boss',
+      title: 'חיפוש באינטרנט',
+    }));
+    await db.query(
+      `INSERT INTO web_research_runs (business_id, run_id, job_id, question, max_sites, state, findings)
+       VALUES ($1, 'WR-probe-q', $2, $3, 3, 'done', NULL),
+              ($1, 'WR-probe-f', $4, 'ספקים של ציוד משרדי', 3, 'done', $5::jsonb)`,
+      [
+        BUSINESS,
+        webQuestionJob.jobId,
+        `תמצאי את הטלפון של ${PROBE}`,
+        webFindingsJob.jobId,
+        JSON.stringify({ items: [{ site: 'אתר', title: `פרטי קשר: ${PROBE}`, details: [] }], blocked: [] }),
+      ],
+    );
+    const webShotPath = join('web', BUSINESS, 'WR-probe-q', 'WS-probe.png');
+    await mkdir(join(config.documentRoot, 'web', BUSINESS, 'WR-probe-q'), { recursive: true });
+    await writeFile(join(config.documentRoot, webShotPath), 'png');
+    await db.query(
+      `INSERT INTO web_screenshots (business_id, shot_id, run_id, url, title, stored_path, sha256)
+       VALUES ($1, 'WS-probe', 'WR-probe-q', 'https://a.example/', 'דף', $2, $3)`,
+      [BUSINESS, webShotPath, 'c'.repeat(64)],
+    );
+    await db.query(
+      `INSERT INTO web_live_frames (business_id, run_id, frame, width, height) VALUES ($1, 'WR-probe-q', $2, 1, 1)`,
+      [BUSINESS, Buffer.from([0])],
+    );
+    await db.query(
+      `INSERT INTO web_live_commands (business_id, command_id, run_id, kind) VALUES ($1, 'WC-probe', 'WR-probe-q', 'done')`,
+      [BUSINESS],
+    );
+
     const plan =await withBusiness(BUSINESS, (bdb) => buildErasurePlan(bdb, { kind: 'contact', identifier: PROBE }));
+    expect(plan.jobIds).toEqual(expect.arrayContaining([webQuestionJob.jobId, webFindingsJob.jobId]));
+    expect(plan.webRunIds).toEqual(['WR-probe-f', 'WR-probe-q']);
+    for (const [table, count] of [
+      ['web_research_runs', 2],
+      ['web_screenshots', 1],
+      ['web_live_frames', 1],
+      ['web_live_commands', 1],
+    ] as const) {
+      expect(plan.items.find((item) => item.table === table && item.action === 'delete')?.count, table).toBe(count);
+    }
+    expect(plan.filePaths).toContain(join(config.documentRoot, webShotPath));
     for (const table of ['external_reads', 'external_events', 'external_learning_jobs']) {
       expect(plan.items.find((item) => item.table === table && item.action === 'delete')?.count, table).toBe(1);
     }
@@ -928,6 +992,12 @@ describe('what an erasure leaves behind', () => {
     expect(decisions.rows).toHaveLength(0);
     const contactDocuments = await db.query('SELECT 1 FROM contact_documents WHERE business_id = $1', [BUSINESS]);
     expect(contactDocuments.rows).toHaveLength(0);
+    // Migration 087's rows that carry no probe, asserted gone directly — and the file.
+    for (const table of ['web_screenshots', 'web_live_frames', 'web_live_commands']) {
+      const left = await db.query(`SELECT 1 FROM ${table} WHERE business_id = $1`, [BUSINESS]);
+      expect(left.rows, table).toHaveLength(0);
+    }
+    await expect(stat(join(config.documentRoot, webShotPath))).rejects.toThrow();
     // Migration 085's id-only clearance, asserted gone directly.
     const clearances = await db.query('SELECT 1 FROM contact_auto_clearances WHERE business_id = $1', [BUSINESS]);
     expect(clearances.rows).toHaveLength(0);

@@ -283,6 +283,7 @@ import { LIKE_ESCAPE, likeLiteral } from '../util/like.js';
 import { TERMINAL_STAGES } from '../production/store.js';
 import { LEARNING_JOB_STALE_MINUTES, signedSystemNames } from '../external/store.js';
 import { toOneLine } from '../util/bidi.js';
+import { webShotFile } from '../tenancy/paths.js';
 
 export { LIKE_ESCAPE };
 
@@ -410,6 +411,14 @@ export interface ErasurePlan {
   calendarEventsKept: CalendarEventKept[];
   /** `external_events` rows to erase — see `EXTERNAL_EVENTS_ERASED_PREDICATE`. */
   externalEventIds: string[];
+  /**
+   * `web_research_runs` to erase, sorted — every run whose `job_id` is in the
+   * FINAL `jobIds` (a kept job keeps its run). Its screenshots and live rows
+   * go with it — see `WEB_RESEARCH_RUNS_ERASED_PREDICATE`. Non-empty means the
+   * preview also says that what the sites and the search provider hold is
+   * not deleted. Included in `planFingerprint`.
+   */
+  webRunIds: string[];
   /**
    * `contact_suggestions` rows to erase, sorted — see
    * `CONTACT_SUGGESTIONS_ERASED_PREDICATE`. Included in `planFingerprint`.
@@ -1224,6 +1233,48 @@ export const EXTERNAL_EVENTS_ERASED_PREDICATE = `business_id = $1 AND event_id =
 export const EXTERNAL_LEARNING_JOBS_ERASED_PREDICATE = `business_id = $1 AND job_id = ANY ($2)`;
 
 /**
+ * Web research (migration 087). A person can be in the question ("find Dana
+ * Cohen's phone") or in what the sites said (`findings`), so:
+ *
+ * - `web_research_runs.question` (`ILIKE`) and `findings`
+ *   (`jsonbContentMatches`) are contact-anchor discovery sources. A matched
+ *   run pulls its `job_id` — and its `screenshot_job_id`, the job that sent a
+ *   screenshot on — into `jobIds`, and the run is then erased WITH ITS JOB:
+ *   `ErasurePlan.webRunIds` is every run whose `job_id` is in the final
+ *   `jobIds`, so a job the owner kept keeps its run.
+ * - `web_screenshots` (url, title, the file), `web_live_frames` and
+ *   `web_live_commands` go with their run. The screenshot files go into
+ *   `filePaths` only when `webShotFile` places them under
+ *   `web/<businessId>/`; any other stored path is `filesNotDeleted`.
+ *
+ * A window anchor brackets runs by their own `created_at`. A document anchor
+ * has no closure: a run never references a document, and a predicate
+ * pretending otherwise would be a lie (the position `approval_requests`
+ * takes). No foreign keys between the four tables or to `jobs`, so no cascade
+ * to order against; the executor still deletes child before parent.
+ *
+ * What the sites and the search provider received (the pages fetched, the
+ * queries sent) is NEVER deleted — this module has no client for either —
+ * and the preview says so (`WEB_RESEARCH_KEPT_NOTE` in the dashboard views).
+ *
+ * Parameters, in `countItems` and in the executor: `$1` businessId, `$2`
+ * webRunIds.
+ */
+export const WEB_RESEARCH_RUNS_ERASED_PREDICATE = `business_id = $1 AND run_id = ANY ($2)`;
+export const WEB_SCREENSHOTS_ERASED_PREDICATE = `business_id = $1 AND run_id = ANY ($2)`;
+export const WEB_LIVE_FRAMES_ERASED_PREDICATE = `business_id = $1 AND run_id = ANY ($2)`;
+export const WEB_LIVE_COMMANDS_ERASED_PREDICATE = `business_id = $1 AND run_id = ANY ($2)`;
+
+/**
+ * A run the browser is still working on (or waiting on the owner for)
+ * refuses the erasure, at plan time and again under the executor's row lock:
+ * the runner would go on writing screenshots and findings under a row this
+ * erasure deletes — the name coming back a moment after it was reported
+ * gone. The same reasoning as `PRODUCTION_LIVE_CONDITION`.
+ */
+export const WEB_RUN_LIVE_CONDITION = `state IN ('queued', 'running', 'awaiting_human')`;
+
+/**
  * A learning job that is still open counts as live, beside `LIVE_PHASES`.
  *
  * `learn.ts` moves a learning job `intake → understand → closed|failed`, and
@@ -1854,6 +1905,19 @@ export async function buildErasurePlan(
       'event_id',
     )) externalEventIds.add(eventId);
 
+    // Web research (migration 087), by the question and by the findings. A
+    // run brings its job and its screenshot job; the run goes with its job.
+    const webRuns = await db.query<{ job_id: string; screenshot_job_id: string | null }>(
+      `SELECT job_id, screenshot_job_id FROM web_research_runs
+        WHERE business_id = $1
+          AND (question ILIKE $2 ${LIKE_ESCAPE} OR ${jsonbContentMatches('findings', '$2')})`,
+      [businessId, pattern],
+    );
+    for (const row of webRuns.rows) {
+      jobIds.add(row.job_id);
+      if (row.screenshot_job_id !== null) jobIds.add(row.screenshot_job_id);
+    }
+
     const setupHit = await db.query<{ hit: boolean }>(
       `SELECT EXISTS (
          SELECT 1 FROM setup_packages
@@ -1957,6 +2021,18 @@ export async function buildErasurePlan(
       [businessId, anchor.fromIso, anchor.toIso],
       'production_id',
     )) productionIds.add(productionId);
+
+    // A web research run's own `created_at` brings its job (and screenshot
+    // job). No document anchor reaches a run: it never references a document.
+    const webRunsInWindow = await db.query<{ job_id: string; screenshot_job_id: string | null }>(
+      `SELECT job_id, screenshot_job_id FROM web_research_runs
+        WHERE business_id = $1 AND created_at >= $2 AND created_at < $3`,
+      [businessId, anchor.fromIso, anchor.toIso],
+    );
+    for (const row of webRunsInWindow.rows) {
+      jobIds.add(row.job_id);
+      if (row.screenshot_job_id !== null) jobIds.add(row.screenshot_job_id);
+    }
   }
 
   if (anchor.kind === 'document') {
@@ -2274,6 +2350,18 @@ export async function buildErasurePlan(
   for (const id of keptJobList) noteFor('job', id);
   const jobList = [...jobIds].filter((id) => !keptJobs.has(id));
 
+  // Web research runs go with their job, from the FINAL list (a kept job
+  // keeps its run). See `WEB_RESEARCH_RUNS_ERASED_PREDICATE`.
+  const webRunList =
+    jobList.length === 0
+      ? []
+      : (await idsFrom(
+          db,
+          `SELECT run_id FROM web_research_runs WHERE business_id = $1 AND job_id = ANY ($2)`,
+          [businessId, jobList],
+          'run_id',
+        )).sort();
+
   // Suggestions that go with what this erasure destroys, from the FINAL lists
   // (kept jobs and documents already subtracted): a new-topic suggestion fed
   // by a decision of an erased job, and a public-document suggestion on an
@@ -2336,6 +2424,20 @@ export async function buildErasurePlan(
     }
   }
 
+  if (webRunList.length > 0) {
+    const { rows } = await db.query<{ run_id: string }>(
+      `SELECT run_id FROM web_research_runs
+        WHERE ${WEB_RESEARCH_RUNS_ERASED_PREDICATE} AND ${WEB_RUN_LIVE_CONDITION}`,
+      [businessId, webRunList],
+    );
+    for (const row of rows) {
+      refusals.push({
+        kind: 'live_job',
+        detail: `החיפוש באינטרנט ${row.run_id} עדיין בעבודה. חכה שיסתיים ואז מחק.`,
+      });
+    }
+  }
+
   const filePaths: string[] = [];
   if (documentList.length > 0) {
     const { rows } = await db.query<{ document_id: string; stored_path: string }>(
@@ -2394,6 +2496,20 @@ export async function buildErasurePlan(
       for (const relative of row.preview_path === null ? [row.stored_path] : [row.stored_path, row.preview_path]) {
         (isProducedPath(relative, prefix) ? filePaths : filesNotDeleted).push(join(documentRoot, relative));
       }
+    }
+  }
+  // The screenshots of an erased run, absolute — only when `webShotFile`
+  // places the stored path under `web/<businessId>/`; any other path is
+  // corrupt or tampered and goes to `filesNotDeleted`, shown, never unlinked.
+  if (webRunList.length > 0) {
+    const { rows } = await db.query<{ stored_path: string }>(
+      `SELECT stored_path FROM web_screenshots WHERE ${WEB_SCREENSHOTS_ERASED_PREDICATE}`,
+      [businessId, webRunList],
+    );
+    for (const row of rows) {
+      const file = webShotFile(documentRoot, businessId, row.stored_path);
+      if (file === null) filesNotDeleted.push(join(documentRoot, row.stored_path));
+      else filePaths.push(file);
     }
   }
   if (productionList.length > 0 || jobIds.size > 0) {
@@ -2525,7 +2641,7 @@ export async function buildErasurePlan(
   const items = await countItems(
     db, anchor, jobList, documentList, memoryIds, digestList, draftList, mailList,
     ledgerItemList, ledgerRuleList, productionList, colleagueList, setupPackageMatched, externalEventList,
-    contactSuggestionList,
+    contactSuggestionList, webRunList,
   );
 
   return {
@@ -2546,6 +2662,7 @@ export async function buildErasurePlan(
     filesNotDeleted,
     calendarEventsKept,
     externalEventIds: externalEventList,
+    webRunIds: webRunList,
     contactSuggestionIds: contactSuggestionList,
     externalSystemsKept,
     descriptionMentionsContact,
@@ -2579,6 +2696,7 @@ async function countItems(
   setupPackageMatched: boolean,
   externalEventIds: string[],
   contactSuggestionIds: string[],
+  webRunIds: string[],
 ): Promise<ErasureItem[]> {
   const businessId = db.businessId;
   const one = async (
@@ -2864,6 +2982,32 @@ async function countItems(
       'delete',
       `SELECT count(*)::text AS n FROM external_learning_jobs WHERE ${EXTERNAL_LEARNING_JOBS_ERASED_PREDICATE}`,
       [businessId, jobIds],
+    ),
+    // Web research (migration 087): child rows before the run, the order the
+    // executor deletes in. See `WEB_RESEARCH_RUNS_ERASED_PREDICATE`.
+    await one(
+      'web_live_commands',
+      'delete',
+      `SELECT count(*)::text AS n FROM web_live_commands WHERE ${WEB_LIVE_COMMANDS_ERASED_PREDICATE}`,
+      [businessId, webRunIds],
+    ),
+    await one(
+      'web_live_frames',
+      'delete',
+      `SELECT count(*)::text AS n FROM web_live_frames WHERE ${WEB_LIVE_FRAMES_ERASED_PREDICATE}`,
+      [businessId, webRunIds],
+    ),
+    await one(
+      'web_screenshots',
+      'delete',
+      `SELECT count(*)::text AS n FROM web_screenshots WHERE ${WEB_SCREENSHOTS_ERASED_PREDICATE}`,
+      [businessId, webRunIds],
+    ),
+    await one(
+      'web_research_runs',
+      'delete',
+      `SELECT count(*)::text AS n FROM web_research_runs WHERE ${WEB_RESEARCH_RUNS_ERASED_PREDICATE}`,
+      [businessId, webRunIds],
     ),
     await one(
       'job_plans',

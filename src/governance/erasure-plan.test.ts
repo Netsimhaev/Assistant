@@ -2284,3 +2284,160 @@ describe('WhatsApp contact suggestions (migration 086)', () => {
     expect(await left()).toEqual(['SG-auto-in', 'SG-out']);
   });
 });
+
+/**
+ * Web research (migration 087). `web_research_runs.question` and `findings`
+ * are discovery sources that pull the run's job (and its screenshot job) in;
+ * the run goes with its job, its screenshots and live rows with the run, and
+ * the screenshot files into `filePaths` — only under `web/<businessId>/`.
+ * What the sites and the search provider hold is never deleted, and the
+ * preview says so.
+ */
+describe('web research', () => {
+  beforeEach(async () => {
+    await resetDatabase();
+  });
+
+  afterAll(async () => {
+    await closePool();
+  });
+
+  async function aRun(
+    runId: string,
+    jobId: string,
+    question: string,
+    opts: { findings?: unknown; screenshotJobId?: string | null; state?: string; createdAt?: string } = {},
+  ): Promise<void> {
+    await testDb().query(
+      `INSERT INTO web_research_runs (business_id, run_id, job_id, question, max_sites, state, findings, screenshot_job_id, created_at)
+       VALUES ($1, $2, $3, $4, 3, $5, $6::jsonb, $7, coalesce($8::timestamptz, now()))`,
+      [
+        BUSINESS,
+        runId,
+        jobId,
+        question,
+        opts.state ?? 'done',
+        opts.findings === undefined ? null : JSON.stringify(opts.findings),
+        opts.screenshotJobId ?? null,
+        opts.createdAt ?? null,
+      ],
+    );
+  }
+
+  async function aShot(shotId: string, runId: string, storedPath?: string): Promise<string> {
+    const path = storedPath ?? join('web', BUSINESS, runId, `${shotId}.png`);
+    const file = join(config.documentRoot, path);
+    await mkdir(join(file, '..'), { recursive: true });
+    await writeFile(file, 'png');
+    await testDb().query(
+      `INSERT INTO web_screenshots (business_id, shot_id, run_id, url, title, stored_path, sha256)
+       VALUES ($1, $2, $3, 'https://a.example/', 't', $4, $5)`,
+      [BUSINESS, shotId, runId, path, 'a'.repeat(64)],
+    );
+    return file;
+  }
+
+  async function liveRows(runId: string): Promise<void> {
+    await testDb().query(
+      `INSERT INTO web_live_frames (business_id, run_id, frame, width, height) VALUES ($1, $2, $3, 1, 1)`,
+      [BUSINESS, runId, Buffer.from([0])],
+    );
+    await testDb().query(
+      `INSERT INTO web_live_commands (business_id, command_id, run_id, kind) VALUES ($1, $2, $3, 'done')`,
+      [BUSINESS, `CMD-${runId}`, runId],
+    );
+  }
+
+  const count = (plan: Awaited<ReturnType<typeof buildErasurePlan>>, table: string): number | undefined =>
+    plan.items.find((i) => i.table === table && i.action === 'delete')?.count;
+
+  const exists = async (path: string): Promise<boolean> => stat(path).then(() => true, () => false);
+
+  it('discovers a contact named only in a research question, deletes run, shots, live rows and files, and says what stays', async () => {
+    const job = await bareJob('web-q');
+    const shotJob = await bareJob('web-q-shot');
+    const other = await bareJob('web-q-other');
+    await aRun('RUN-1', job, `תמצאי את הטלפון של ${RONIT}`, { screenshotJobId: shotJob });
+    await aRun('RUN-2', other, 'מחיר מקרר');
+    const file = await aShot('SH-1', 'RUN-1');
+    const otherFile = await aShot('SH-2', 'RUN-2');
+    await liveRows('RUN-1');
+
+    const plan = await withBusiness(BUSINESS, (bdb) => buildErasurePlan(bdb, { kind: 'contact', identifier: RONIT }));
+    expect(plan.jobIds).toEqual(expect.arrayContaining([job, shotJob]));
+    expect(plan.jobIds).not.toContain(other);
+    expect(plan.webRunIds).toEqual(['RUN-1']);
+    expect(count(plan, 'web_research_runs')).toBe(1);
+    expect(count(plan, 'web_screenshots')).toBe(1);
+    expect(count(plan, 'web_live_frames')).toBe(1);
+    expect(count(plan, 'web_live_commands')).toBe(1);
+    expect(plan.filePaths).toContain(file);
+    const html = renderErasure({ csrf: 't', anchorLabel: RONIT, plan });
+    expect(html).toContain('מה שנמצא באתרים ואצל ספק החיפוש — לא נמחק');
+
+    await withBusiness(BUSINESS, (bdb) => executeErasure(bdb, plan));
+    expect((await testDb().query('SELECT run_id FROM web_research_runs')).rows).toEqual([{ run_id: 'RUN-2' }]);
+    expect((await testDb().query('SELECT shot_id FROM web_screenshots')).rows).toEqual([{ shot_id: 'SH-2' }]);
+    expect((await testDb().query('SELECT 1 FROM web_live_frames')).rows).toHaveLength(0);
+    expect((await testDb().query('SELECT 1 FROM web_live_commands')).rows).toHaveLength(0);
+    expect(await exists(file)).toBe(false);
+    expect(await exists(otherFile)).toBe(true);
+  });
+
+  it('discovers a contact named only in the findings (JSON-escaped too)', async () => {
+    const job = await bareJob('web-f');
+    const name = 'אלפא בע"מ';
+    await aRun('RUN-F', job, 'ספקים של ציוד', { findings: { items: [{ site: name, details: [] }], blocked: [] } });
+    const plan = await withBusiness(BUSINESS, (bdb) => buildErasurePlan(bdb, { kind: 'contact', identifier: name }));
+    expect(plan.jobIds).toContain(job);
+    expect(plan.webRunIds).toEqual(['RUN-F']);
+  });
+
+  it('a job the owner kept keeps its run', async () => {
+    const job = await bareJob('web-kept');
+    await aRun('RUN-K', job, `שאלה על ${RONIT}`);
+    await withBusiness(BUSINESS, (bdb) => keepItem(bdb, { kind: 'job', itemId: job, note: 'לשימור' }));
+    const plan = await withBusiness(BUSINESS, (bdb) => buildErasurePlan(bdb, { kind: 'contact', identifier: RONIT }));
+    expect(plan.webRunIds).toEqual([]);
+    expect(count(plan, 'web_research_runs')).toBe(0);
+    expect(renderErasure({ csrf: 't', anchorLabel: RONIT, plan })).not.toContain('ספק החיפוש');
+  });
+
+  it('closes runs by created_at for a window anchor', async () => {
+    const inside = await bareJob('web-win-in');
+    const outside = await bareJob('web-win-out');
+    await aRun('RUN-IN', inside, 'א', { createdAt: '2026-03-10T10:00:00Z' });
+    await aRun('RUN-OUT', outside, 'ב', { createdAt: '2026-05-10T10:00:00Z' });
+    const plan = await withBusiness(BUSINESS, (bdb) =>
+      buildErasurePlan(bdb, { kind: 'window', fromIso: '2026-03-01T00:00:00Z', toIso: '2026-04-01T00:00:00Z' }),
+    );
+    expect(plan.webRunIds).toEqual(['RUN-IN']);
+  });
+
+  it('a screenshot path outside web/<businessId>/ goes to filesNotDeleted, never filePaths', async () => {
+    const job = await bareJob('web-stray');
+    await aRun('RUN-S', job, `על ${RONIT}`);
+    const stray = await aShot('SH-S', 'RUN-S', join('produced', 'elsewhere.png'));
+    const plan = await withBusiness(BUSINESS, (bdb) => buildErasurePlan(bdb, { kind: 'contact', identifier: RONIT }));
+    expect(plan.filePaths).not.toContain(stray);
+    expect(plan.filesNotDeleted).toContain(stray);
+  });
+
+  it('refuses while a run it would erase is still running', async () => {
+    const job = await bareJob('web-live');
+    await aRun('RUN-L', job, `על ${RONIT}`, { state: 'running' });
+    const plan = await withBusiness(BUSINESS, (bdb) => buildErasurePlan(bdb, { kind: 'contact', identifier: RONIT }));
+    expect(plan.refusals.map((r) => r.kind)).toContain('live_job');
+    await expect(withBusiness(BUSINESS, (bdb) => executeErasure(bdb, plan))).rejects.toBeInstanceOf(ErasureRefusedError);
+  });
+
+  it('the executor refuses a run that went live after the preview', async () => {
+    const job = await bareJob('web-race');
+    await aRun('RUN-R', job, `על ${RONIT}`);
+    const plan = await withBusiness(BUSINESS, (bdb) => buildErasurePlan(bdb, { kind: 'contact', identifier: RONIT }));
+    expect(plan.refusals).toEqual([]);
+    await testDb().query(`UPDATE web_research_runs SET state = 'awaiting_human' WHERE run_id = 'RUN-R'`);
+    await expect(withBusiness(BUSINESS, (bdb) => executeErasure(bdb, plan))).rejects.toBeInstanceOf(ErasureRefusedError);
+    expect((await testDb().query('SELECT 1 FROM web_research_runs')).rows).toHaveLength(1);
+  });
+});
