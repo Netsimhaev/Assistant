@@ -127,12 +127,27 @@ describe('/research', () => {
     expect(html).toContain('נפח 400 ליטר');
     expect(html).toContain('הסתיים');
     expect(html).toContain('המחיר לא אומת בדף');
+    // The verified host comes first, the model's label after it.
+    expect(html).toContain('<strong>shop.example (חנות א)</strong>');
     expect(html).toContain('חנות ג');
     expect(html).toContain('ביקש אימות שאני לא רובוט');
     expect(html).toContain('מקרר &lt;b&gt;זול&lt;/b&gt;');
     expect(html).not.toContain('‮');
     // A link that is not http(s) is never an href.
     expect(html).not.toContain('href="javascript:');
+  });
+
+  it('an item with no price says "ללא מחיר", not that the price was not verified', async () => {
+    await finishedRun(BUSINESS, 'בלי מחיר', {
+      items: [item({ price: null, priceUnverified: false })],
+      blocked: [],
+      sortedByPrice: true,
+      truncated: false,
+    });
+    const base = await start();
+    const html = await (await get(base, await login(base), '/research')).text();
+    expect(html).toContain('ללא מחיר');
+    expect(html).not.toContain('המחיר לא אומת בדף');
   });
 
   it('lists runs newest first, at most RESEARCH_LIST_LIMIT', async () => {

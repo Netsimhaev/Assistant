@@ -66,4 +66,11 @@ describe('verifyFindings', () => {
     expect(r.items).toHaveLength(20);
     expect(r.truncated).toBe(true);
   });
+  it('more than 20 blocked sites are cut and flagged, not an unparseable answer', () => {
+    const blocked = Array.from({ length: 30 }, (_, i) => ({ site: `אתר${i}`, reason: 'captcha' }));
+    const r = ok(verifyFindings(mk([item()], blocked), ctx()));
+    expect(r.blocked).toHaveLength(20);
+    expect(r.truncated).toBe(true);
+    expect(r.items).toHaveLength(1);
+  });
 });

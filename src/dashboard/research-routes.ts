@@ -27,7 +27,7 @@ import { loadActiveCharter } from '../charter/store.js';
 import { config } from '../config.js';
 import type { BusinessDb } from '../db/pool.js';
 import { webShotFile } from '../tenancy/paths.js';
-import { BLOCKED_REASON_HE, PRICE_UNVERIFIED_HE } from '../web/render.js';
+import { BLOCKED_REASON_HE, priceLabel, siteLabel } from '../web/render.js';
 import type { BlockedReason } from '../web/findings.js';
 import type { ResearchState } from '../web/store.js';
 import { escapeHtml as esc, escLabel, page, renderNotFound } from './views.js';
@@ -146,9 +146,9 @@ function renderRun(run: RunRow, shots: ShotRow[], timeZone: string): string {
       ? '<p class="muted">לא נמצאו פריטים.</p>'
       : `<ol>${items
           .map((i) => {
-            const price = i.price !== null && !i.priceUnverified ? escLabel(i.price) : escLabel(PRICE_UNVERIFIED_HE);
+            const price = escLabel(priceLabel(i.price, i.priceUnverified));
             const details = i.details.length === 0 ? '' : `<ul>${i.details.map((d) => `<li>${escLabel(d)}</li>`).join('')}</ul>`;
-            return `<li><strong>${escLabel(i.site)}</strong> — ${link(i.url, i.title || i.url)} — ${price}${details}</li>`;
+            return `<li><strong>${escLabel(siteLabel(i.site, i.url))}</strong> — ${link(i.url, i.title || i.url)} — ${price}${details}</li>`;
           })
           .join('')}</ol>`;
   const blockedList =

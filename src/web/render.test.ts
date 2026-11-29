@@ -13,9 +13,25 @@ const f = (o: Partial<VerifiedFindings> = {}): VerifiedFindings => ({
 describe('renderResearchWhatsApp', () => {
   it('renders item lines, blocked sites and the link', () => {
     const t = renderResearchWhatsApp(f({ blocked: [{ site: 'אתר', reason: 'captcha' }] }), 'מנעול', 'https://d/x');
-    expect(t).toContain('1. שופ — ₪100 — משלוח חינם');
+    expect(t).toContain('1. x.example (שופ) — ₪100 — משלוח חינם');
     expect(t).toContain('לא נבדקו: אתר (ביקש אימות שאני לא רובוט)');
     expect(t).toContain('https://d/x');
+  });
+  it('the verified host comes first, so a page cannot pass itself off under the name of another site', () => {
+    const t = renderResearchWhatsApp(f({ items: [vi({ site: 'אמזון', url: 'https://evil.example/p' })] }), 'q', 'l');
+    expect(t).toContain('1. evil.example (אמזון) — ₪100');
+    // A label equal to the host is not repeated.
+    expect(renderResearchWhatsApp(f({ items: [vi({ site: 'x.example' })] }), 'q', 'l')).toContain('1. x.example — ₪100');
+  });
+  it('no price from the model reads "ללא מחיר", not "unverified"', () => {
+    const t = renderResearchWhatsApp(f({ items: [vi({ price: null, priceUnverified: false })] }), 'q', 'l');
+    expect(t).toContain('ללא מחיר');
+    expect(t).not.toContain('המחיר לא אומת בדף');
+  });
+  it('a hard clamp keeps the message within the WhatsApp limit even with a huge blocked line', () => {
+    const blocked = Array.from({ length: 20 }, (_, i) => ({ site: 'א'.repeat(400) + i, reason: 'captcha' as const }));
+    const t = renderResearchWhatsApp(f({ blocked }), 'ש'.repeat(900), 'https://d/x');
+    expect(t.length).toBeLessThanOrEqual(4000);
   });
   it('says unverified price and mixed currencies', () => {
     const t = renderResearchWhatsApp(f({ items: [vi({ price: null, priceUnverified: true })], sortedByPrice: false }), 'q', 'l');

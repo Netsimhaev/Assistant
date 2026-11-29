@@ -6,6 +6,7 @@ import { pageKey } from './page-snapshot.js';
 
 export const MAX_ITEMS = 20;
 export const MAX_DETAILS = 10;
+export const MAX_BLOCKED = 20;
 
 export const Currency = z.enum(['ILS', 'USD', 'EUR', 'GBP', 'CNY', 'other']);
 export type Currency = z.infer<typeof Currency>;
@@ -28,7 +29,7 @@ export const ResearchFindings = z
           .strict(),
       )
       .max(MAX_ITEMS),
-    blocked: z.array(z.object({ site: z.string(), reason: BlockedReason }).strict()),
+    blocked: z.array(z.object({ site: z.string(), reason: BlockedReason }).strict()).max(MAX_BLOCKED),
   })
   .strict();
 export type ResearchFindings = z.infer<typeof ResearchFindings>;
@@ -84,6 +85,14 @@ export function verifyFindings(
       const c = candidate as { items: unknown[] };
       if (c.items.length > MAX_ITEMS) {
         candidate = { ...c, items: c.items.slice(0, MAX_ITEMS) };
+        cut = true;
+      }
+    }
+    // The same cut for `blocked`: a long list is shortened and flagged, never an unreadable answer.
+    if (candidate !== null && typeof candidate === 'object' && Array.isArray((candidate as { blocked?: unknown }).blocked)) {
+      const c = candidate as { blocked: unknown[] };
+      if (c.blocked.length > MAX_BLOCKED) {
+        candidate = { ...c, blocked: c.blocked.slice(0, MAX_BLOCKED) };
         cut = true;
       }
     }
