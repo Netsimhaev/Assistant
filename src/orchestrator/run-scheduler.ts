@@ -27,6 +27,7 @@ import { localChromiumHost } from '../web/local-chromium-host.js';
 import { createLiveHumanBridge } from '../web/live.js';
 import { createResearchRunner } from '../web/runner.js';
 import { askScreenshotQuestion } from '../web/screenshot-question.js';
+import { getBusiness } from '../tenancy/businesses.js';
 import {
   SCHEDULER_BUSINESS_DEADLINE_MS,
   SCHEDULER_INTERVAL_MS,
@@ -71,6 +72,8 @@ const researchRunner = createResearchRunner({
   // screenshot ends with a boss-command question to send it.
   onScreenshotRequest: (businessId, run, shotId, delivery) =>
     askScreenshotQuestion(businessId, run, shotId, delivery.messenger),
+  // A business suspended (or deleted) mid-run stops at its next tool call.
+  isBusinessActive: async (businessId) => (await getBusiness(businessId))?.status === 'active',
 });
 
 // Kept across intervals: who still has a pass in the air, and where the

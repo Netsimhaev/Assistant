@@ -68,6 +68,12 @@ export interface ResearchRunnerDeps {
   heartbeatMs?: number;
   stopGraceMs?: number;
   humanWaitMs?: number;
+  /**
+   * Whether the business is still active (`run-scheduler.ts` builds it from
+   * `getBusiness` in `src/tenancy/`). Required: a runner that cannot tell
+   * would keep researching for a suspended business.
+   */
+  isBusinessActive: (businessId: string) => Promise<boolean>;
 }
 
 export interface ResearchRunner {
@@ -105,6 +111,7 @@ export function createResearchRunner(deps: ResearchRunnerDeps): ResearchRunner {
     heartbeatMs: deps.heartbeatMs ?? WEB_RESEARCH_HEARTBEAT_MS,
     stopGraceMs: deps.stopGraceMs ?? WEB_RESEARCH_STOP_GRACE_MS,
     humanWaitMs: deps.humanWaitMs ?? WEB_HUMAN_WAIT_MS,
+    isBusinessActive: deps.isBusinessActive,
   };
 
   const free = (): number => concurrency - running.size - reserved;

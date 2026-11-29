@@ -80,6 +80,12 @@ export const WEB_RESEARCH_HEARTBEAT_MS = 30_000;
 export const WEB_HUMAN_WAIT_MS = 300_000;
 /** After a stop, how long the agent has to return its findings before it is aborted. */
 export const WEB_RESEARCH_STOP_GRACE_MS = 60_000;
+/**
+ * The most times one run may ask the owner for help (a CAPTCHA). Each ask is
+ * a WhatsApp message to the owner and up to `WEB_HUMAN_WAIT_MS` of paused
+ * clock, so an agent that keeps asking must not be able to keep pinging him.
+ */
+export const WEB_HUMAN_REQUESTS_PER_RUN = 2;
 
 /** The browser connection is no longer signed and live (at start, or mid-run). */
 export const SIGNATURE_LOST_HE = 'הדפדפן נותק';
@@ -93,6 +99,9 @@ export const RESEARCH_ERROR_HE = 'המחקר נעצר בגלל תקלה';
 const STOP_TEXT = 'research stopped — return your findings JSON now with what you have';
 const SEARCH_OFF_TEXT = 'search is not configured — open sites directly';
 const SEARCH_CAP_TEXT = 'the daily search limit is reached — open sites directly';
+/** Refusals of `request_human`: nothing goes to the owner, the agent moves on. */
+export const HUMAN_LIMIT_TEXT = 'no more help requests in this run — skip this site and continue with others';
+export const HUMAN_SAME_SITE_TEXT = 'this site was already skipped in this run — do not ask again; continue with other sites';
 
 /**
  * The live view (`live.ts`, Task 10) plugs in here; the default skips every
@@ -133,6 +142,13 @@ export interface RunOneDeps {
   stopGraceMs: number;
   /** How long a human may take before `request_human` answers 'timeout' (`WEB_HUMAN_WAIT_MS`). */
   humanWaitMs: number;
+  /**
+   * Whether the business is still registered and active. The status lives in
+   * the platform table `businesses`, which the app role cannot read, so the
+   * scheduler process injects it (`run-scheduler.ts`, via `src/tenancy/`).
+   * A suspended (or deleted) business stops its runs at the next tool call.
+   */
+  isBusinessActive: (businessId: string) => Promise<boolean>;
 }
 
 /**
@@ -264,6 +280,11 @@ export async function runOne(
       signed: await webSigned(db),
       kill: await checkKillSwitch(db, 'ops.web', true),
     }));
+    // Off the business connection: the status read is the platform pool's.
+    if (!(await deps.isBusinessActive(businessId))) {
+      stop('business_inactive');
+      throw new ResearchToolRefusal(STOP_TEXT);
+    }
     if (!check.signed) {
       stop('signature');
       throw new ResearchToolRefusal(STOP_TEXT);
@@ -282,6 +303,7 @@ export async function runOne(
 
   const shots = new Set<string>();
   const skippedHosts = new Set<string>();
+  let humanRequests = 0;
   let lastUrl: string | null = null;
   const seen = (s: PageSnapshot): PageSnapshot => {
     lastUrl = s.url;
@@ -342,6 +364,11 @@ export async function runOne(
     },
     requestHuman: async (reason) => {
       await guard();
+      // Both refusals send nothing to the owner: the agent reads them and moves on.
+      const currentHost = lastUrl === null ? null : hostOf(lastUrl);
+      if (currentHost !== null && skippedHosts.has(currentHost)) throw new ResearchToolRefusal(HUMAN_SAME_SITE_TEXT);
+      if (humanRequests >= WEB_HUMAN_REQUESTS_PER_RUN) throw new ResearchToolRefusal(HUMAN_LIMIT_TEXT);
+      humanRequests += 1;
       timer.pause();
       let outcome: 'solved' | 'skipped' | 'timeout';
       // Raced against the human wait: a bridge that never answers cannot hold the run.

@@ -28,6 +28,7 @@ import { INTERRUPTED_EMPTY_HE, INTERRUPTED_HE, INTERRUPTED_SHOTS_HE } from './de
 import type { EgressProxy } from './egress-proxy.js';
 import { createLiveHumanBridge } from './live.js';
 import { createResearchRunner, SIGNATURE_LOST_HE, type ResearchDelivery } from './runner.js';
+import { HUMAN_LIMIT_TEXT, HUMAN_SAME_SITE_TEXT, WEB_HUMAN_REQUESTS_PER_RUN } from './run-one.js';
 import type { SearchProvider } from './search.js';
 import { claimRun, createRun } from './store.js';
 
@@ -170,6 +171,7 @@ function runner(researcher: Researcher, extra: Partial<Parameters<typeof createR
     proxy: fakeProxy,
     dashboardBaseUrl: 'https://dash.example',
     stopGraceMs: 2_000,
+    isBusinessActive: async () => true,
     ...extra,
   });
 }
@@ -391,6 +393,95 @@ describe('research runner', () => {
     expect(row.state).toBe('interrupted');
     expect(row.findings?.items).toHaveLength(1);
     expect(sent.texts[0]!.split('\n')[0]).toBe(INTERRUPTED_HE);
+  });
+
+  it(`request_human is capped at ${WEB_HUMAN_REQUESTS_PER_RUN} per run; the refusals reach the agent and nothing reaches the owner`, async () => {
+    await seedRun();
+    const sent: Sent = { texts: [], files: 0 };
+    let bridged = 0;
+    const outcomes: string[] = [];
+    const r = runner(
+      async ({ tools }) => {
+        for (const site of ['https://a.example/x', 'https://b.example/x', 'https://c.example/x', 'https://d.example/x']) {
+          await tools.navigate(site);
+          try {
+            outcomes.push(await tools.requestHuman('captcha'));
+          } catch (error) {
+            outcomes.push(toolErrorText(error));
+          }
+        }
+        return { raw: '{"items":[],"blocked":[]}', costUsd: null };
+      },
+      {
+        humanBridge: async ({ messenger }) => {
+          bridged += 1;
+          await messenger?.send({ text: 'help', jobId: null });
+          return 'skipped';
+        },
+      },
+    );
+    await r.startQueued(TEST_BUSINESS, delivery(sent));
+    await r.drain();
+    expect(bridged).toBe(2);
+    expect(outcomes).toEqual(['skipped', 'skipped', HUMAN_LIMIT_TEXT, HUMAN_LIMIT_TEXT]);
+    // Two owner messages for help, then the delivery — nothing for the refused asks.
+    expect(sent.texts.filter((t) => t === 'help')).toHaveLength(2);
+  });
+
+  it('request_human for a host already skipped in this run is refused without asking the owner', async () => {
+    await seedRun();
+    let bridged = 0;
+    const outcomes: string[] = [];
+    const r = runner(
+      async ({ tools }) => {
+        await tools.navigate(PAGE);
+        outcomes.push(await tools.requestHuman('captcha'));
+        await tools.navigate('https://shop.example/other');
+        try {
+          outcomes.push(await tools.requestHuman('captcha'));
+        } catch (error) {
+          outcomes.push(toolErrorText(error));
+        }
+        return { raw: '{"items":[],"blocked":[]}', costUsd: null };
+      },
+      {
+        humanBridge: async () => {
+          bridged += 1;
+          return 'timeout';
+        },
+      },
+    );
+    await r.startQueued(TEST_BUSINESS, delivery({ texts: [], files: 0 }));
+    await r.drain();
+    expect(bridged).toBe(1);
+    expect(outcomes).toEqual(['timeout', HUMAN_SAME_SITE_TEXT]);
+  });
+
+  it('a business that is no longer active stops the run at its next tool call (interrupted)', async () => {
+    const runId = await seedRun();
+    let active = true;
+    let navigated = 0;
+    const errors: string[] = [];
+    const r = runner(
+      async ({ tools }) => {
+        await tools.navigate(PAGE);
+        navigated += 1;
+        active = false;
+        try {
+          await tools.navigate('https://shop.example/two');
+          navigated += 1;
+        } catch (error) {
+          errors.push(toolErrorText(error));
+        }
+        return { raw: findingsJson(), costUsd: null };
+      },
+      { isBusinessActive: async () => active },
+    );
+    await r.startQueued(TEST_BUSINESS, delivery({ texts: [], files: 0 }));
+    await r.drain();
+    expect(navigated).toBe(1);
+    expect(errors[0]).toContain('research stopped');
+    expect((await runRow(runId)).state).toBe('interrupted');
   });
 
   it('a human bridge that never answers resolves timeout after the human wait', async () => {
