@@ -3,7 +3,7 @@ import { actionClassLabel } from '../domain/labels.js';
 import { ATTACHMENTS_KEY, AttachmentRef, formatAttachmentSize } from '../domain/attachment-ref.js';
 import type { ConfirmationOption } from '../governance/instruction-confirmations.js';
 import { READ_ONLY_TOOLS, classifyAction, isOutbound, refineActionClass } from '../policy/classify.js';
-import { markInvisibleControls, stripBidiControls } from '../util/bidi.js';
+import { markInvisibleControls, stripBidiControls, toOneLine } from '../util/bidi.js';
 import { canonicalJson } from '../util/canonical.js';
 import { formatMinor } from '../util/money.js';
 import type { ExternalSystem } from '../domain/external-system.js';
@@ -141,6 +141,22 @@ export interface WhatsAppEchoContext {
   timeZone: string;
   /** The source note for a `wa.send_message` recipient, or null when it has none. */
   recipientNote: (to: string) => string | null;
+  /**
+   * The page a research screenshot (`attachScreenshotId`, Task 12) was taken
+   * of — resolved by the caller from the job's binding. Absent, or null for
+   * the step's id, and the question is refused: a file the owner cannot see
+   * named is a file he did not approve.
+   */
+  screenshotNote?: (shotId: string) => { title: string; url: string } | null;
+}
+
+const SCREENSHOT_UNSHOWN = 'צילום המסך שאמור להישלח לא נמצא — השאלה לא נשאלה.';
+
+/** The screenshot a WhatsApp step names (own key, string), or null. */
+function stepScreenshotId(step: PlanStep): string | null {
+  if (step.toolName !== 'wa.send_message' || !Object.hasOwn(step.input, 'attachScreenshotId')) return null;
+  const v = step.input['attachScreenshotId'];
+  return typeof v === 'string' ? v : null;
 }
 
 /** `sendAt` in the charter timezone, `DD/MM/YYYY HH:MM`; the raw value when it does not parse. */
@@ -344,6 +360,13 @@ export function renderStepEcho(
   if (Object.hasOwn(step.input, ATTACHMENTS_KEY)) {
     lines.push(...attachmentLines(step.input[ATTACHMENTS_KEY]));
   }
+  const shotId = stepScreenshotId(step);
+  const shot = shotId === null ? null : (wa?.screenshotNote?.(shotId) ?? null);
+  if (shot !== null) {
+    // A web page's own words: bidi controls stripped, one line (constraints).
+    lines.push(`יישלח צילום: ${labelText(toOneLine(stripBidiControls(shot.title)))}`);
+    lines.push(`כתובת הדף: ${labelText(toOneLine(stripBidiControls(shot.url)))}`);
+  }
   const extras = Object.keys(step.input)
     .filter((key) => (!KNOWN_KEYS.has(key) || (key === 'sendAt' && !whatsapp)) && key !== ATTACHMENTS_KEY)
     .sort();
@@ -373,6 +396,8 @@ function optionEchoes(
     if (problem !== null) return { refused: problem };
     const redaction = externalRedactionProblem(step, redactPatterns);
     if (redaction !== null) return { refused: redaction };
+    const shotId = stepScreenshotId(step);
+    if (shotId !== null && (wa?.screenshotNote?.(shotId) ?? null) === null) return { refused: SCREENSHOT_UNSHOWN };
     const echo = renderStepEcho(step, currency, systems, wa);
     if (echo === '') continue;
     if (echo.length > MAX_ECHO_CHARS_PER_STEP) return { refused: TOO_LONG };

@@ -43,6 +43,7 @@ import { createWhatsAppContactsAdapter } from './adapters/whatsapp-contacts.js';
 import { WHATSAPP_CONTACTS_SYSTEM } from '../charter/amend-whatsapp-contacts.js';
 import { loadConversation } from '../whatsapp/contact-conversations.js';
 import { recordOutbound } from '../whatsapp/store.js';
+import { screenshotById } from '../web/store.js';
 import { canonicalHash } from '../util/canonical.js';
 import { PRODUCTION_TOOLS_MISSING_REASON } from '../production/render-error.js';
 import { withBusiness } from '../db/pool.js';
@@ -903,6 +904,8 @@ export async function businessRuntime(server: ServerRuntime, db: BusinessDb): Pr
           // during a later step, long after this runtime's `db` was released.
           conversationNumber: async (bid, conversationId) =>
             withBusiness(bid, async (bdb) => (await loadConversation(bdb, conversationId))?.contactKey ?? null),
+          // Task 12: the adapter re-reads and re-hashes a research screenshot itself.
+          screenshotFile: async (bid, shotId) => withBusiness(bid, (bdb) => screenshotById(bdb, shotId)),
           recordOutbound: async (bid, input) => {
             await withBusiness(bid, (bdb) => recordOutbound(bdb, input));
           },

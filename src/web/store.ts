@@ -8,7 +8,9 @@
  * schedulers or a late heartbeat can race, and the loser must see `false`/
  * `null`, never overwrite the winner.
  */
+import { join } from 'node:path';
 import { ulid } from 'ulid';
+import { config } from '../config.js';
 import type { BusinessDb } from '../db/pool.js';
 
 export type ResearchState = 'queued' | 'running' | 'awaiting_human' | 'done' | 'interrupted' | 'failed';
@@ -325,4 +327,63 @@ export async function runShots(db: BusinessDb, runId: string, limit: number): Pr
     [db.businessId, runId, limit],
   );
   return rows.map((r) => ({ shotId: r.shot_id, runId: r.run_id, url: r.url, title: r.title, storedPath: r.stored_path, sha256: r.sha256 }));
+}
+
+export async function loadRun(db: BusinessDb, runId: string): Promise<ResearchRun | null> {
+  const { rows } = await db.query<RunRow>(
+    `SELECT ${COLUMNS} FROM web_research_runs WHERE business_id = $1 AND run_id = $2`,
+    [db.businessId, runId],
+  );
+  const row = rows[0];
+  return row === undefined ? null : toRun(row);
+}
+
+/**
+ * Binds the run to the job that asks to send its screenshot — once. A run
+ * already bound (a second question, a race) answers false and nothing moves.
+ */
+export async function claimScreenshotJob(db: BusinessDb, runId: string, jobId: string): Promise<boolean> {
+  const { rowCount } = await db.query(
+    `UPDATE web_research_runs SET screenshot_job_id = $3
+      WHERE business_id = $1 AND run_id = $2 AND screenshot_job_id IS NULL`,
+    [db.businessId, runId, jobId],
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+export interface BoundScreenshot {
+  /** Absolute path under `DOCUMENT_ROOT` (`stored_path` is relative to it). */
+  path: string;
+  sha256: string;
+  title: string;
+  url: string;
+}
+
+/** A `web_screenshots` row of this business by id (no job binding — callers check that first). */
+export async function screenshotById(db: BusinessDb, shotId: string): Promise<BoundScreenshot | null> {
+  const { rows } = await db.query<{ stored_path: string; sha256: string; title: string; url: string }>(
+    `SELECT stored_path, sha256, title, url FROM web_screenshots WHERE business_id = $1 AND shot_id = $2`,
+    [db.businessId, shotId],
+  );
+  const row = rows[0];
+  return row === undefined ? null : { path: join(config.documentRoot, row.stored_path), sha256: row.sha256, title: row.title, url: row.url };
+}
+
+/**
+ * The screenshot `shotId` as `jobId` may send it — non-null ONLY when `jobId`
+ * is the `screenshot_job_id` of the research run the shot belongs to, all in
+ * this business. The one binding that lets an initiated WhatsApp carry a file
+ * (Task 12): any other job, a shot of another run, or another business's row
+ * answers null.
+ */
+export async function screenshotOfJob(db: BusinessDb, jobId: string, shotId: string): Promise<BoundScreenshot | null> {
+  const { rows } = await db.query<{ stored_path: string; sha256: string; title: string; url: string }>(
+    `SELECT s.stored_path, s.sha256, s.title, s.url
+       FROM web_screenshots s
+       JOIN web_research_runs r ON r.business_id = s.business_id AND r.run_id = s.run_id
+      WHERE s.business_id = $1 AND s.shot_id = $3 AND r.screenshot_job_id = $2`,
+    [db.businessId, jobId, shotId],
+  );
+  const row = rows[0];
+  return row === undefined ? null : { path: join(config.documentRoot, row.stored_path), sha256: row.sha256, title: row.title, url: row.url };
 }

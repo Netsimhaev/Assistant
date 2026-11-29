@@ -468,3 +468,37 @@ describe('the WhatsApp echo (task 13)', () => {
     expect(echo).toContain('שדה נוסף: sendAt = 2026-11-24T07:00:00Z');
   });
 });
+
+describe('screenshot echo (task 12)', () => {
+  const shotStep = (): PlanStep => ({
+    ...step('wa.send_message', { to: '+972501234567', body: 'טיסה — https://f.example', attachScreenshotId: 'SHOT-1' }),
+    agent: 'comms.whatsapp',
+  });
+
+  it('echo shows the screenshot title', () => {
+    const echo = renderStepEchoWith(shotStep(), 'ILS', [], {
+      timeZone: 'Asia/Jerusalem',
+      recipientNote: () => null,
+      screenshotNote: (id) => (id === 'SHOT-1' ? { title: `טיסה${RLO} לאילת\nשורה`, url: 'https://f.example/x' } : null),
+    });
+    expect(echo).toContain('יישלח צילום: טיסה לאילת שורה');
+    expect(echo).toContain('כתובת הדף: https://f.example/x');
+    expect(echo).not.toContain(RLO);
+  });
+
+  it('refuses the question when the screenshot cannot be shown', () => {
+    const option: ConfirmationOption = {
+      label: 'x',
+      planHash: 'h',
+      plan: { goal: 'g', assumptions: [], steps: [shotStep()] } as unknown as Plan,
+      contactSource: null,
+    };
+    const r = renderConfirmationQuestion([option], {
+      currency: 'ILS',
+      systems: [],
+      redactPatterns: [],
+      whatsapp: { timeZone: 'Asia/Jerusalem', recipientNote: () => null, screenshotNote: () => null },
+    });
+    expect('refused' in r).toBe(true);
+  });
+});

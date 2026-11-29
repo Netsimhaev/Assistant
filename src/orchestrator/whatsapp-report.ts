@@ -389,6 +389,11 @@ const FAILURE_REASON_HE: Readonly<Record<string, string>> = {
   // A WhatsApp attachment without a conversation (run-plan.ts, both layers).
   'run_due:wa_attachment_without_conversation': 'אפשר לצרף קובץ להודעת וואטסאפ רק כתשובה לפנייה של איש קשר',
   wa_attachment_without_conversation: 'אפשר לצרף קובץ להודעת וואטסאפ רק כתשובה לפנייה של איש קשר',
+  // Task 12: a research screenshot on an initiated WhatsApp.
+  'run_due:wa_screenshot_not_bound': 'צילום המסך אינו שייך לשאלת השליחה שאישרת',
+  wa_screenshot_not_bound: 'צילום המסך אינו שייך לשאלת השליחה שאישרת',
+  'run_due:wa_attachment_conflict': 'הודעת וואטסאפ יכולה לצרף צילום מסך או מסמך — לא את שניהם',
+  wa_attachment_conflict: 'הודעת וואטסאפ יכולה לצרף צילום מסך או מסמך — לא את שניהם',
 };
 
 /**

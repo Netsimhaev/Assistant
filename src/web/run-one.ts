@@ -125,7 +125,8 @@ export interface RunOneDeps {
   proxy: () => Promise<EgressProxy>;
   dashboardBaseUrl: string;
   humanBridge: HumanBridge;
-  onScreenshotRequest: (businessId: string, run: ResearchRun, shotId: string) => Promise<void>;
+  /** Task 12: the "send the screenshot to …?" question, asked on the delivery's own messenger. */
+  onScreenshotRequest: (businessId: string, run: ResearchRun, shotId: string, delivery: ResearchDelivery) => Promise<void>;
   leaseOwner: string;
   timeoutMs: number;
   heartbeatMs: number;
@@ -169,7 +170,7 @@ async function finish(
     const shotId = topShots(outcome.findings, 1)[0];
     if (shotId !== undefined) {
       try {
-        await deps.onScreenshotRequest(businessId, final, shotId);
+        await deps.onScreenshotRequest(businessId, final, shotId, delivery);
       } catch (error) {
         console.error('web research screenshot request failed', error instanceof Error ? error.message : error);
       }

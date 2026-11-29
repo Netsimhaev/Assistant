@@ -26,6 +26,7 @@ import { startEgressProxy } from '../web/egress-proxy.js';
 import { localChromiumHost } from '../web/local-chromium-host.js';
 import { createLiveHumanBridge } from '../web/live.js';
 import { createResearchRunner } from '../web/runner.js';
+import { askScreenshotQuestion } from '../web/screenshot-question.js';
 import {
   SCHEDULER_BUSINESS_DEADLINE_MS,
   SCHEDULER_INTERVAL_MS,
@@ -66,6 +67,10 @@ const researchRunner = createResearchRunner({
   dashboardBaseUrl: server.dashboardBaseUrl,
   // The CAPTCHA live view: the owner gets a WhatsApp link and solves it in the dashboard.
   humanBridge: createLiveHumanBridge({ dashboardBaseUrl: server.dashboardBaseUrl }),
+  // Task 12: a run whose instruction named a WhatsApp recipient for its
+  // screenshot ends with a boss-command question to send it.
+  onScreenshotRequest: (businessId, run, shotId, delivery) =>
+    askScreenshotQuestion(businessId, run, shotId, delivery.messenger),
 });
 
 // Kept across intervals: who still has a pass in the air, and where the

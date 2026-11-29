@@ -54,7 +54,7 @@ function runtime(gateway: ReturnType<typeof createFakeGateway>, wired: boolean):
   return {
     registry: new AdapterRegistry(
       wired
-        ? [createWhatsAppContactsAdapter({ gateway, conversationNumber: async () => null, recordOutbound: async () => {} })]
+        ? [createWhatsAppContactsAdapter({ gateway, conversationNumber: async () => null, screenshotFile: async () => null, recordOutbound: async () => {} })]
         : [],
     ),
     credentials: envCredentials({}, 'TEST_CRED_'),
