@@ -7,7 +7,7 @@ import { installCharter } from '../charter/store.js';
 import { compileCharter } from '../charter/compile.js';
 import { BusinessCharter, KNOWN_TOOL_NAMES } from '../domain/charter.js';
 import { addresseeOf, NEVER_FULLY_AUTONOMOUS } from '../domain/action.js';
-import { AGENT_ALLOWLISTS, isToolPermitted } from '../charter/capabilities.js';
+import { AGENT_ALLOWLISTS, isToolPermitted, matchesPattern } from '../charter/capabilities.js';
 import {
   CEILING_EXEMPT_TOOLS,
   classifyAction,
@@ -208,13 +208,14 @@ describe('read-only must mean no side effect, not merely no action class', () =>
   it('redacts a read-only tool that nonetheless leaves the instance', async () => {
     const bundle = await withBusiness(BUSINESS, (bdb) => installCharter(bdb, buildCharter()));
 
-    // browser.navigate is in READ_ONLY_TOOLS *and* OUTBOUND_TOOLS. It carries
-    // no action class, so it short-circuited past redaction — making a URL an
-    // unredacted egress channel.
+    // media.generate_image is in READ_ONLY_TOOLS *and* OUTBOUND_TOOLS. It carries
+    // no action class, so it short-circuited past redaction — making its prompt
+    // an unredacted egress channel. (browser.navigate was the example until it
+    // left OUTBOUND_TOOLS in isolated-browser part 1, B9.)
     const decision = await evaluateFor(
-      'browser.navigate',
-      { url: 'https://supplier.example/?ref=123456789' },
-      ctx(bundle, { agent: 'ops.web' }),
+      'media.generate_image',
+      { prompt: 'a poster with ref=123456789' },
+      ctx(bundle, { agent: 'prod.media' }),
     );
 
     expect(decision.outcome).toBe('allow');
@@ -225,9 +226,9 @@ describe('read-only must mean no side effect, not merely no action class', () =>
   it('holds quiet hours over an outbound read-only tool too', async () => {
     const bundle = await withBusiness(BUSINESS, (bdb) => installCharter(bdb, buildCharter()));
     const decision = await evaluateFor(
-      'browser.navigate',
-      { url: 'https://supplier.example/' },
-      ctx(bundle, { agent: 'ops.web', now: new Date('2026-08-18T00:00:00.000Z') }),
+      'media.generate_image',
+      { prompt: 'a poster' },
+      ctx(bundle, { agent: 'prod.media', now: new Date('2026-08-18T00:00:00.000Z') }),
     );
 
     expect(decision.outcome).toBe('deny');
@@ -652,5 +653,39 @@ describe('the two external-system tools are outbound, classified and known', () 
     const engineSource = await readFile('src/policy/engine.ts', 'utf8');
     expect(engineSource).toContain('resolveExternalCall(');
     expect(engineSource).toContain('ctx.bundle.externalSystems');
+  });
+});
+
+describe('web research tools (isolated browser, part 1)', () => {
+  const RESEARCH_TOOLS = ['web.research', 'web.search', 'browser.nav_click', 'browser.request_human'];
+
+  it('research tools are read-only, unclassified, known, and owned by ops.web only', () => {
+    for (const tool of RESEARCH_TOOLS) {
+      expect(READ_ONLY_TOOLS.has(tool), `${tool} read-only`).toBe(true);
+      expect(classifiedToolNames().includes(tool), `${tool} unclassified`).toBe(false);
+      expect(classifyAction(tool), `${tool} class`).toBeNull();
+      expect(KNOWN_TOOL_NAMES.has(tool), `${tool} known`).toBe(true);
+      const owners = (Object.keys(AGENT_ALLOWLISTS) as (keyof typeof AGENT_ALLOWLISTS)[]).filter(
+        (agent) => AGENT_ALLOWLISTS[agent].some((pattern) => matchesPattern(tool, pattern)),
+      );
+      expect(owners, tool).toEqual(['ops.web']);
+    }
+  });
+
+  it('web reading tools are not outbound (B9)', () => {
+    for (const tool of [
+      'browser.navigate',
+      'browser.snapshot',
+      'browser.screenshot',
+      'web.search',
+      'browser.nav_click',
+    ]) {
+      expect(isOutbound(tool), `${tool} outbound`).toBe(false);
+      expect(ingestsExternalContent(tool), `${tool} ingests`).toBe(true);
+    }
+    expect(ingestsExternalContent('web.research')).toBe(true);
+    expect(isOutbound('web.research')).toBe(false);
+    expect(ingestsExternalContent('browser.request_human')).toBe(false);
+    expect(isOutbound('browser.request_human')).toBe(false);
   });
 });

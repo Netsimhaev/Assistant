@@ -134,6 +134,15 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   'browser.navigate',
   'browser.snapshot',
   'browser.screenshot',
+  // Part 1 of the isolated browser (spec §6.3): the research tools run in a
+  // fenced Chromium and write nothing outward. `web.research` and
+  // `web.search` are read-only by construction; `browser.nav_click` follows
+  // a link inside the fence; `browser.request_human` only asks the owner for
+  // help. Never classified: a class here would need a new ActionClass.
+  'web.research',
+  'web.search',
+  'browser.nav_click',
+  'browser.request_human',
   'media.generate_image',
   'media.generate_video',
   'media.inspect',
@@ -163,6 +172,11 @@ const INGESTS_EXTERNAL_CONTENT: Record<string, boolean> = {
   'browser.navigate': true,
   'browser.snapshot': true,
   'browser.screenshot': true,
+  'web.research': true,
+  'web.search': true,
+  'browser.nav_click': true,
+  // Only asks the owner for help; reads nothing from a page.
+  'browser.request_human': false,
   'browser.click': true,
   'browser.fill': true,
   'browser.submit_order': true,
@@ -369,7 +383,9 @@ const OUTBOUND_TOOLS: ReadonlySet<string> = new Set([
   'credential.request_session',
   'crm.write',
   'accounting.write',
-  'browser.navigate',
+  // B9: `browser.navigate`, `browser.snapshot`, `browser.screenshot`,
+  // `web.*` and `browser.nav_click` are reads inside a fenced Chromium behind
+  // an egress proxy, so they are not outbound.
   'browser.click',
   'browser.fill',
   'browser.submit_order',

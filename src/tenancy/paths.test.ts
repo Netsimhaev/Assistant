@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { config } from '../config.js';
 import { isValidBusinessId, RESERVED_BUSINESS_IDS } from '../db/pool.js';
-import { businessDocumentRoot, businessFolderUnder, businessSaveRoot, isFolderOfBusiness } from './paths.js';
+import { businessDocumentRoot, businessFolders, businessFolderUnder, businessSaveRoot, isFolderOfBusiness, webShotDir } from './paths.js';
 
 const SRC = fileURLToPath(new URL('..', import.meta.url));
 
@@ -35,6 +35,14 @@ describe('business folders on the server (spec §5.8)', () => {
     // Control: the same shape, not reserved, is valid.
     expect(isValidBusinessId('producer')).toBe(true);
     expect(() => businessDocumentRoot('produced')).toThrow(/invalid business id/);
+  });
+
+  it("'web' is a reserved business id — it is the parent of every business's research screenshots", () => {
+    expect(RESERVED_BUSINESS_IDS.has('web')).toBe(true);
+    expect(isValidBusinessId('web')).toBe(false);
+    expect(isValidBusinessId('webs')).toBe(true);
+    expect(businessFolders('alpha-shop').web).toBe(webShotDir('alpha-shop'));
+    expect(webShotDir('alpha-shop')).toBe(join(config.documentRoot, 'web', 'alpha-shop'));
   });
 
   it('every literal first segment under a server root is a reserved business id', async () => {

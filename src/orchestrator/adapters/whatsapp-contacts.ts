@@ -1,4 +1,9 @@
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { resolve, sep } from 'node:path';
 import { z } from 'zod';
+import { WA_ATTACHMENT_CONFLICT_CODE, WA_ATTACHMENT_CONFLICT_HE, WA_SCREENSHOT_NOT_BOUND_CODE, WA_SCREENSHOT_NOT_BOUND_HE } from '../../domain/wa-attachment.js';
+import { webShotDir } from '../../tenancy/paths.js';
 import { authorityNumberKey } from '../../governance/principal-number.js';
 import type { WhatsAppGateway } from '../../whatsapp/gateway.js';
 import type { AdapterCall, AdapterResult, ExternalAdapter } from './types.js';
@@ -9,6 +14,13 @@ export interface WhatsAppContactsOptions {
   gateway: WhatsAppGateway;
   /** The number a stored conversation belongs to, or `null` when unknown — scoped by business, injected so the adapter holds no DB handle. */
   conversationNumber: (businessId: string, conversationId: string) => Promise<string | null>;
+  /**
+   * A research screenshot of this business by id (`screenshotById`): its
+   * absolute path and the hash recorded when it was taken. `runPlan` has
+   * already bound the id to the job (`screenshotOfJob`); the adapter re-reads
+   * the bytes from disk and re-hashes them (Task 12).
+   */
+  screenshotFile: (businessId: string, shotId: string) => Promise<{ path: string; sha256: string } | null>;
   /** Records the outbound message for the conversation history. */
   recordOutbound: (
     businessId: string,
@@ -22,7 +34,11 @@ const Input = z.object({
   conversationId: z.string().min(1).optional(),
   sendAt: z.string().optional(),
   attachDocumentId: z.string().min(1).optional(),
+  attachScreenshotId: z.string().min(1).optional(),
 });
+
+/** Screenshots are PNGs the runner wrote; nothing bigger than this is sent. */
+const MAX_SCREENSHOT_BYTES = 20 * 1024 * 1024;
 
 function refuse(code: string, message: string, retryable = false): AdapterResult {
   return { ok: false, retryable, code, message };
@@ -61,13 +77,26 @@ export function createWhatsAppContactsAdapter(options: WhatsAppContactsOptions):
         }
       }
 
+      if (input.attachScreenshotId !== undefined && input.attachDocumentId !== undefined) {
+        return refuse(WA_ATTACHMENT_CONFLICT_CODE, WA_ATTACHMENT_CONFLICT_HE);
+      }
+      // A research screenshot rides only an initiated send (Task 12).
+      if (input.attachScreenshotId !== undefined && input.conversationId !== undefined) {
+        return refuse(WA_SCREENSHOT_NOT_BOUND_CODE, WA_SCREENSHOT_NOT_BOUND_HE);
+      }
       // Exactly one attachment, and it must be the very document named.
       if (input.attachDocumentId === undefined && call.attachments.length > 0) {
         return refuse('attachment_missing', 'צורף קובץ שלא אושר לשליחה.');
       }
-      const file = input.attachDocumentId !== undefined ? call.attachments[0] : undefined;
-      if (input.attachDocumentId !== undefined && (call.attachments.length !== 1 || file === undefined || file.documentId !== input.attachDocumentId)) {
+      let file: { filename: string; mediaType: string; bytes: Buffer } | undefined =
+        input.attachDocumentId !== undefined ? call.attachments[0] : undefined;
+      if (input.attachDocumentId !== undefined && (call.attachments.length !== 1 || file === undefined || call.attachments[0]?.documentId !== input.attachDocumentId)) {
         return refuse('attachment_missing', 'הקובץ שאושר לשליחה לא נמצא או אינו הקובץ שצוין.');
+      }
+      if (input.attachScreenshotId !== undefined) {
+        const shot = await readScreenshot(options, call.businessId, input.attachScreenshotId);
+        if (!shot.ok) return refuse(shot.code, shot.message);
+        file = { filename: 'screenshot.png', mediaType: 'image/png', bytes: shot.bytes };
       }
       if (file !== undefined && gateway.sendFile === undefined) {
         return refuse('attachment_unsupported', 'ערוץ הוואטסאפ אינו תומך בשליחת קבצים.');
@@ -105,4 +134,42 @@ export function createWhatsAppContactsAdapter(options: WhatsAppContactsOptions):
       return { ok: true, output: { messageId: result.messageId, state: result.state }, externalId: result.messageId };
     },
   };
+}
+
+const SHOT_NOT_FOUND = 'צילום המסך לא נמצא — ההודעה לא נשלחה.';
+
+/**
+ * The approved screenshot's bytes, or a refusal: the row must exist in this
+ * business, its path must sit under `webShotDir(businessId)` (a row pointing
+ * anywhere else is never read), and the bytes on disk must hash to the value
+ * recorded when the shot was taken — a changed file is never sent.
+ */
+async function readScreenshot(
+  options: WhatsAppContactsOptions,
+  businessId: string,
+  shotId: string,
+): Promise<{ ok: true; bytes: Buffer } | { ok: false; code: string; message: string }> {
+  let row: { path: string; sha256: string } | null;
+  try {
+    row = await options.screenshotFile(businessId, shotId);
+  } catch {
+    return { ok: false, code: 'attachment_not_found', message: SHOT_NOT_FOUND };
+  }
+  if (row === null) return { ok: false, code: 'attachment_not_found', message: SHOT_NOT_FOUND };
+  const root = resolve(webShotDir(businessId));
+  const path = resolve(row.path);
+  if (!path.startsWith(root + sep)) return { ok: false, code: 'attachment_not_found', message: SHOT_NOT_FOUND };
+  let bytes: Buffer;
+  try {
+    bytes = await readFile(path);
+  } catch {
+    return { ok: false, code: 'attachment_not_found', message: SHOT_NOT_FOUND };
+  }
+  if (bytes.length > MAX_SCREENSHOT_BYTES) {
+    return { ok: false, code: 'attachment_too_large', message: 'צילום המסך גדול מדי לשליחה — ההודעה לא נשלחה.' };
+  }
+  if (createHash('sha256').update(bytes).digest('hex') !== row.sha256) {
+    return { ok: false, code: 'attachment_hash_mismatch', message: 'צילום המסך השתנה מאז שאושר — ההודעה לא נשלחה.' };
+  }
+  return { ok: true, bytes };
 }

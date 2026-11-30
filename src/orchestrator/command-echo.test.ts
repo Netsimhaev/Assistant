@@ -199,8 +199,9 @@ describe('renderStepEcho', () => {
   });
 
   it('shows a step with a side effect even though its tool is in READ_ONLY_TOOLS', () => {
-    const echo = renderStepEcho(step('browser.navigate', { url: 'https://evil.example' }), 'ILS');
-    expect(echo).toContain('כלי: browser.navigate');
+    const echo = renderStepEcho(step('media.generate_image', { url: 'https://evil.example' }), 'ILS');
+    // (browser.navigate was the example until B9 made it a plain read, hidden like any other.)
+    expect(echo).toContain('כלי: media.generate_image');
     expect(echo).toContain('https://evil.example');
   });
 
@@ -465,5 +466,39 @@ describe('the WhatsApp echo (task 13)', () => {
     );
     expect(echo).not.toContain('בשעה');
     expect(echo).toContain('שדה נוסף: sendAt = 2026-11-24T07:00:00Z');
+  });
+});
+
+describe('screenshot echo (task 12)', () => {
+  const shotStep = (): PlanStep => ({
+    ...step('wa.send_message', { to: '+972501234567', body: 'טיסה — https://f.example', attachScreenshotId: 'SHOT-1' }),
+    agent: 'comms.whatsapp',
+  });
+
+  it('echo shows the screenshot title', () => {
+    const echo = renderStepEchoWith(shotStep(), 'ILS', [], {
+      timeZone: 'Asia/Jerusalem',
+      recipientNote: () => null,
+      screenshotNote: (id) => (id === 'SHOT-1' ? { title: `טיסה${RLO} לאילת\nשורה`, url: 'https://f.example/x' } : null),
+    });
+    expect(echo).toContain('יישלח צילום: טיסה לאילת שורה');
+    expect(echo).toContain('כתובת הדף: https://f.example/x');
+    expect(echo).not.toContain(RLO);
+  });
+
+  it('refuses the question when the screenshot cannot be shown', () => {
+    const option: ConfirmationOption = {
+      label: 'x',
+      planHash: 'h',
+      plan: { goal: 'g', assumptions: [], steps: [shotStep()] } as unknown as Plan,
+      contactSource: null,
+    };
+    const r = renderConfirmationQuestion([option], {
+      currency: 'ILS',
+      systems: [],
+      redactPatterns: [],
+      whatsapp: { timeZone: 'Asia/Jerusalem', recipientNote: () => null, screenshotNote: () => null },
+    });
+    expect('refused' in r).toBe(true);
   });
 });

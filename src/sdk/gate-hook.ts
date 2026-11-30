@@ -10,7 +10,7 @@ import { evaluateToolCall } from '../policy/engine.js';
 import { ingestsExternalContent } from '../policy/classify.js';
 import { markContentIngested } from '../orchestrator/jobs.js';
 import { isFolderOfBusiness } from '../tenancy/paths.js';
-import { isPathWithin, readPathArgument, translateToolName } from './tool-names.js';
+import { agentHoldsPathTool, isPathWithin, readPathArgument, translateToolName } from './tool-names.js';
 
 export interface GateHookBinding {
   agent: AgentId;
@@ -84,8 +84,16 @@ export interface GateHookBinding {
    * every business's documents, and a read scoped to it would let an
    * attacker's document in one business point the reader at another's.
    * `createGateHook` refuses a root whose last segment is not `db.businessId`.
+   *
+   * `null` only for an agent whose SDK tool list carries no filesystem path at
+   * all — the research agent (`ops.web`), whose six tools take URLs, refs and
+   * queries. `createGateHook` refuses `null` for any agent that holds a path
+   * tool (`agentHoldsPathTool`), so `know.reader` cannot be built without its
+   * root; and a path-scoped call that still arrives under `null` (an MCP
+   * `doc.fetch`) is denied before the gate is asked. Required either way, so a
+   * caller states which rather than omitting it.
    */
-  documentRoot: string;
+  documentRoot: string | null;
   /** Injectable clock, for the quiet-hours step. Real time when omitted. */
   now?: Date;
 }
@@ -114,7 +122,13 @@ export function createGateHook(binding: GateHookBinding) {
   // Refused at construction, before the SDK runs at all: a reader handed the
   // server root, or another business's folder, is a wiring fault, and a hook
   // that denied each read instead would look like "the document said nothing".
-  if (!isFolderOfBusiness(binding.documentRoot, binding.db.businessId)) {
+  if (binding.documentRoot === null) {
+    if (agentHoldsPathTool(binding.agent)) {
+      throw new Error(
+        `createGateHook: documentRoot may be null only for an agent with no filesystem tool — ${binding.agent} holds one`,
+      );
+    }
+  } else if (!isFolderOfBusiness(binding.documentRoot, binding.db.businessId)) {
     throw new Error(
       `createGateHook: documentRoot must be the business folder <DOCUMENT_ROOT>/${binding.db.businessId} ` +
         '(businessDocumentRoot), not the server root or another business folder',
@@ -187,7 +201,8 @@ async function decide(
 
     if (translated.pathScoped) {
       const path = readPathArgument(hook.tool_input);
-      if (path === null || !isPathWithin(path, binding.documentRoot)) {
+      // No root at all is a denial, never "no scope applies".
+      if (path === null || binding.documentRoot === null || !isPathWithin(path, binding.documentRoot)) {
         binding.onDecision?.({
           tool: translated.internal,
           decision: 'deny',

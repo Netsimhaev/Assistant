@@ -37,3 +37,29 @@ export const WA_ATTACHMENT_WITHOUT_CONVERSATION_CODE = 'wa_attachment_without_co
 export const WA_ATTACHMENT_NOT_CARD_CODE = 'wa_attachment_not_card';
 export const WA_ATTACHMENT_WITHOUT_CONVERSATION_HE =
   'אפשר לצרף קובץ להודעת וואטסאפ רק כתשובה לפנייה של איש קשר — לא בהודעה שנשלחת ביוזמתך.';
+
+/**
+ * A research screenshot on an owner-initiated WhatsApp (isolated browser,
+ * Task 12) — the one narrow exception to "an initiated message never carries
+ * a file". `attachScreenshotId` is its own key, never `attachDocumentId`: it
+ * may name only a `web_screenshots` row of the research run whose
+ * `screenshot_job_id` is THIS job (`screenshotOfJob`, `src/web/store.ts`),
+ * built by `buildScreenshotQuestion` and shown in the confirmation echo. A
+ * step naming both keys, or a screenshot on a conversation reply, is refused.
+ */
+export function waCarriesScreenshot(input: Record<string, unknown>): boolean {
+  return Object.hasOwn(input, 'attachScreenshotId');
+}
+
+/** The screenshot id a payload names (own key, non-empty string), or null. */
+export function waScreenshotId(input: Record<string, unknown>): string | null {
+  if (!Object.hasOwn(input, 'attachScreenshotId')) return null;
+  const v = input['attachScreenshotId'];
+  return typeof v === 'string' && v !== '' ? v : null;
+}
+
+export const WA_SCREENSHOT_NOT_BOUND_CODE = 'wa_screenshot_not_bound';
+export const WA_SCREENSHOT_NOT_BOUND_HE =
+  'אפשר לצרף צילום מסך להודעת וואטסאפ רק מתוך שאלת השליחה שנבנתה בסוף המחקר שצילם אותו.';
+export const WA_ATTACHMENT_CONFLICT_CODE = 'wa_attachment_conflict';
+export const WA_ATTACHMENT_CONFLICT_HE = 'הודעת וואטסאפ יכולה לצרף צילום מסך או מסמך — לא את שניהם.';

@@ -296,6 +296,10 @@ const FAILURE_REASON_HE: Readonly<Record<string, string>> = {
   delegation_result_corrupted: 'התשובה שהתקבלה מסוכן אחר הייתה פגומה',
   verification_delegated_again: 'תהליך האימות לא הסתיים כראוי',
   verification_answer_missing: 'לא התקבלה תשובה לבדיקה שהתבצעה',
+  research_not_boss_instruction: 'מחקר באינטרנט מותר רק בהוראה שלך',
+  web_not_connected: 'הדפדפן לא מחובר — אפשר לחבר בעמוד החיבורים',
+  web_research_cap: 'הגעת למכסת המחקרים היומית',
+  web_research_disabled: 'המחקר באינטרנט כבוי בעסק הזה',
   local_tool_bad_input: 'הנתונים שהועברו לפעולה לא היו תקינים',
 
   // The one wired outbound adapter's own eight codes (adapters/mail.ts).
@@ -385,6 +389,11 @@ const FAILURE_REASON_HE: Readonly<Record<string, string>> = {
   // A WhatsApp attachment without a conversation (run-plan.ts, both layers).
   'run_due:wa_attachment_without_conversation': 'אפשר לצרף קובץ להודעת וואטסאפ רק כתשובה לפנייה של איש קשר',
   wa_attachment_without_conversation: 'אפשר לצרף קובץ להודעת וואטסאפ רק כתשובה לפנייה של איש קשר',
+  // Task 12: a research screenshot on an initiated WhatsApp.
+  'run_due:wa_screenshot_not_bound': 'צילום המסך אינו שייך לשאלת השליחה שאישרת',
+  wa_screenshot_not_bound: 'צילום המסך אינו שייך לשאלת השליחה שאישרת',
+  'run_due:wa_attachment_conflict': 'הודעת וואטסאפ יכולה לצרף צילום מסך או מסמך — לא את שניהם',
+  wa_attachment_conflict: 'הודעת וואטסאפ יכולה לצרף צילום מסך או מסמך — לא את שניהם',
 };
 
 /**
@@ -521,6 +530,22 @@ async function reportCandidates(db: BusinessDb): Promise<ReportCandidate[]> {
           AND EXISTS (
             SELECT 1 FROM document_productions dp
              WHERE dp.business_id = j.business_id AND dp.origin_job_id = j.job_id
+          )
+        )
+        -- Isolated browser part 1: a job whose plan's only step is
+        -- web.research and that queued a research run is reported by the
+        -- research delivery, not by a "done" sentence here — the run has
+        -- not even started when the job closes.
+        AND NOT (
+          EXISTS (
+            SELECT 1 FROM job_plans p
+             WHERE p.business_id = j.business_id AND p.job_id = j.job_id
+               AND jsonb_array_length(p.plan -> 'steps') = 1
+               AND p.plan -> 'steps' -> 0 ->> 'toolName' = 'web.research'
+          )
+          AND EXISTS (
+            SELECT 1 FROM web_research_runs wr
+             WHERE wr.business_id = j.business_id AND wr.job_id = j.job_id
           )
         )
         AND NOT (

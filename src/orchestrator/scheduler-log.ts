@@ -68,6 +68,11 @@ export function logErrored(result: SchedulerPassResult, businessId: string | nul
   if (result.mailRetentionError !== null) {
     console.error(`mail body retention failed: ${result.mailRetentionError}`);
   }
+  // Screenshot retention (`web/retention.ts`): a failed pass leaves shots past
+  // their 90 days in place until the next one succeeds.
+  if (result.screenshotRetentionError !== null) {
+    console.error(`screenshot retention failed: ${result.screenshotRetentionError}`);
+  }
   // Boss-command confirmations: the expiry statement or the settle sweep's
   // query threw. Nothing is lost — expiry and the sweep both read the record
   // again next pass, and the sweep closes, runs or fails every job parked in
@@ -288,6 +293,10 @@ export function logErrored(result: SchedulerPassResult, businessId: string | nul
       `ledger pass: ${result.ledger.errored.length} item(s) errored: ` +
         result.ledger.errored.map((e) => `${e.itemId}: ${e.error}`).join('; '),
     );
+  }
+  // Web research (`src/web/runner.ts`): the sweep/start threw.
+  if (result.webResearchError !== null) {
+    console.error(`web research stage failed: ${result.webResearchError}`);
   }
   // Document cards returned after a failed delivery (`production/card.ts`).
   if (result.deliveriesReraisedError !== null) {

@@ -528,7 +528,7 @@ ${deleteLink}
  */
 export const DELETED_ITEMS: readonly string[] = [
   'כל הנתונים של העסק אצלנו: משימות, זיכרון, מיילים ומסמכים שנשמרו, פגישות, הגדרות, היסטוריית הפעולות והחשבון של בעל העסק.',
-  'הקבצים של העסק אצלנו: מסמכים שנקלטו, קבצים שהעוזרת הכינה, ותיקיית הקליטה.',
+  'הקבצים של העסק אצלנו: מסמכים שנקלטו, קבצים שהעוזרת הכינה, צילומי מסך מחיפושים באינטרנט, ותיקיית הקליטה.',
   'הרשומות של העסק ביומן הפעולות של הפאנל.',
   'העותק שלנו של מפתחות הגישה למערכות חיצוניות.',
 ];
@@ -626,6 +626,7 @@ function folderRootLabel(failed: string): string {
   if (failed.startsWith('DOCUMENT_INBOX_ROOT/')) return 'תיקיית הקליטה';
   // Before the plain document root: its label is a prefix of this one.
   if (failed.startsWith('DOCUMENT_ROOT/produced/')) return 'תיקיית המסמכים שהעוזרת הפיקה';
+  if (failed.startsWith('DOCUMENT_ROOT/web/')) return 'תיקיית צילומי המסך';
   if (failed.startsWith('DOCUMENT_ROOT/')) return 'תיקיית המסמכים';
   return 'תיקייה אחרת';
 }

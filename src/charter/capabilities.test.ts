@@ -117,6 +117,13 @@ describe('capability table invariants', () => {
     expect(isToolPermitted('ops.web', 'agent.request_help')).toBe(false);
   });
 
+  it('ops.web keeps no comms tool and an empty graph in part 1', () => {
+    for (const tool of AGENT_ALLOWLISTS['ops.web']) {
+      expect(tool.startsWith('mail.') || tool.startsWith('wa.'), tool).toBe(false);
+    }
+    expect(COLLABORATION_GRAPH['ops.web']).toEqual([]);
+  });
+
   it('every agent appears in the denylist and collaboration tables', () => {
     for (const agent of AGENTS) {
       expect(AGENT_DENYLISTS[agent], agent).toBeDefined();

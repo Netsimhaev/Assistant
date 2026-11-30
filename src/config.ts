@@ -255,6 +255,10 @@ export const config = {
   // Model reads of clients' and suppliers' WhatsApp messages, per business per
   // day. 0 stops them.
   contactWaReadsPerDay: positiveInt('CONTACT_WA_READS_PER_DAY', 100),
+  // Web research runs and individual web searches, per business per day (by
+  // the charter's time zone). 0 stops them.
+  webResearchPerDay: positiveInt('WEB_RESEARCH_PER_DAY', 10),
+  webSearchesPerDay: positiveInt('WEB_SEARCHES_PER_DAY', 100),
   // Every instruction spends a planner call, same shape as curationRunsPerDay/
   // delegationsPerDay above. Read by the triage task that wires instructions
   // to the planner, not by transcribe.ts. MUST be counted off its own

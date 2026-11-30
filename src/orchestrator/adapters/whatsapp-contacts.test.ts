@@ -1,4 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { webShotDir } from '../../tenancy/paths.js';
 import { createFakeGateway } from '../../whatsapp/fake-gateway.js';
 import type { WhatsAppGateway } from '../../whatsapp/gateway.js';
 import { createWhatsAppContactsAdapter } from './whatsapp-contacts.js';
@@ -18,12 +22,15 @@ function call(input: unknown, extra: Partial<AdapterCall> = {}): AdapterCall {
   };
 }
 
-function setup(opts: { number?: string | null; gateway?: WhatsAppGateway } = {}) {
+type ShotLookup = (businessId: string, shotId: string) => Promise<{ path: string; sha256: string } | null>;
+
+function setup(opts: { number?: string | null; gateway?: WhatsAppGateway; screenshotFile?: ShotLookup } = {}) {
   const gateway = opts.gateway ?? createFakeGateway();
   const recorded: unknown[] = [];
   const adapter = createWhatsAppContactsAdapter({
     gateway,
     conversationNumber: async () => (opts.number === undefined ? '972501234567' : opts.number),
+    screenshotFile: opts.screenshotFile ?? (async () => null),
     recordOutbound: async (b, i) => {
       recorded.push({ b, i });
     },
@@ -131,5 +138,68 @@ describe('whatsapp-contacts adapter', () => {
       code: 'delivery_unknown',
       retryable: false,
     });
+  });
+});
+
+describe('whatsapp-contacts adapter — research screenshot (task 12)', () => {
+  const dir = join(webShotDir('biz-1'), 'RUN-1');
+  const sha = (b: Buffer): string => createHash('sha256').update(b).digest('hex');
+  afterEach(async () => {
+    await rm(webShotDir('biz-1'), { recursive: true, force: true });
+  });
+
+  async function shot(bytes: Buffer, declared: Buffer = bytes): Promise<ShotLookup> {
+    await mkdir(dir, { recursive: true });
+    const path = join(dir, 'SHOT-1.png');
+    await writeFile(path, bytes);
+    return async (b, id) => (b === 'biz-1' && id === 'SHOT-1' ? { path, sha256: sha(declared) } : null);
+  }
+
+  it('sends the PNG re-read from disk, with the body as caption', async () => {
+    const bytes = Buffer.from('png!');
+    const sent: { bytes: Buffer; mediaType: string; caption: string }[] = [];
+    const gateway: WhatsAppGateway = {
+      ...createFakeGateway(),
+      sendFile: async (i) => {
+        sent.push(i);
+        return { messageId: 'M', state: 'sent' };
+      },
+    };
+    const { adapter } = setup({ gateway, screenshotFile: await shot(bytes) });
+    const r = await adapter.execute(call({ to: '+972501234567', body: 'טיסה', attachScreenshotId: 'SHOT-1' }));
+    expect(r.ok).toBe(true);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.mediaType).toBe('image/png');
+    expect(sent[0]!.caption).toBe('טיסה');
+    expect(Buffer.from(sent[0]!.bytes).equals(bytes)).toBe(true);
+  });
+
+  it('adapter refuses a changed file', async () => {
+    const { adapter } = setup({ screenshotFile: await shot(Buffer.from('tampered'), Buffer.from('original')) });
+    const r = await adapter.execute(call({ to: '+972501234567', body: 'טיסה', attachScreenshotId: 'SHOT-1' }));
+    expect(r).toMatchObject({ ok: false, code: 'attachment_hash_mismatch', retryable: false });
+  });
+
+  it('refuses a stored path outside the business screenshot folder', async () => {
+    const outside = join(webShotDir('biz-2'), 'RUN-1');
+    await mkdir(outside, { recursive: true });
+    const path = join(outside, 'SHOT-1.png');
+    const bytes = Buffer.from('png!');
+    await writeFile(path, bytes);
+    try {
+      const { adapter } = setup({ screenshotFile: async () => ({ path, sha256: sha(bytes) }) });
+      const r = await adapter.execute(call({ to: '+972501234567', body: 'טיסה', attachScreenshotId: 'SHOT-1' }));
+      expect(r).toMatchObject({ ok: false, code: 'attachment_not_found' });
+    } finally {
+      await rm(webShotDir('biz-2'), { recursive: true, force: true });
+    }
+  });
+
+  it('refuses an unknown screenshot, and a step naming both a screenshot and a document', async () => {
+    const { adapter } = setup({ screenshotFile: await shot(Buffer.from('png!')) });
+    const unknown = await adapter.execute(call({ to: '+972501234567', body: 'x', attachScreenshotId: 'SHOT-NOPE' }));
+    expect(unknown).toMatchObject({ ok: false, code: 'attachment_not_found' });
+    const both = await adapter.execute(call({ to: '+972501234567', body: 'x', attachScreenshotId: 'SHOT-1', attachDocumentId: 'DOC-1' }));
+    expect(both).toMatchObject({ ok: false, code: 'wa_attachment_conflict' });
   });
 });

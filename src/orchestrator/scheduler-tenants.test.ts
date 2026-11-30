@@ -8,6 +8,7 @@ import type { ServerRuntime } from './runtime.js';
 import { schedulerPass, type SchedulerPassResult } from './scheduler.js';
 import { tenantPassIsNotable, tenantPassLines } from './scheduler-log.js';
 import { runAllBusinesses, type TenantLoopState, type TenantPass } from './tenants.js';
+import type { ResearchRunner } from '../web/runner.js';
 
 /**
  * Spec §5.3: every interval runs every active business, each on its own
@@ -27,6 +28,7 @@ const SERVER: ServerRuntime = {
   documentInboxRoot: null,
   production: { available: false, sofficePath: null, chromiumPath: null },
   warnings: [],
+  webSearch: null,
   overrides: {},
 };
 
@@ -448,3 +450,78 @@ async function waitFor(done: () => boolean, timeoutMs = 2_000): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
+
+describe('the research runner in the pass', () => {
+  function fakeRunner(calls: string[], fail = false): ResearchRunner {
+    return {
+      async sweepStale(businessId) {
+        calls.push(`sweep:${businessId}`);
+        if (fail) throw new Error('db down');
+        return 1;
+      },
+      async startQueued(businessId) {
+        calls.push(`start:${businessId}`);
+        return 2;
+      },
+      active: () => 0,
+      stopAll: () => undefined,
+      drain: async () => undefined,
+    };
+  }
+
+  it('runAllBusinesses hands the one runner to every business pass', async () => {
+    await registerBusiness(A);
+    await registerBusiness(B);
+    const runner = fakeRunner([]);
+    const handed: unknown[] = [];
+    await runAllBusinesses(SERVER, {
+      perBusinessDeadlineMs: 5_000,
+      state: freshState(),
+      researchRunner: runner,
+      pass: async (_businessId, options) => {
+        handed.push(options.researchRunner);
+        return {} as SchedulerPassResult;
+      },
+    });
+    expect(handed).toEqual([runner, runner]);
+  });
+
+  it('the real pass sweeps stale runs, then starts queued ones, and reports both', async () => {
+    await registerBusiness(A);
+    const calls: string[] = [];
+    const results: SchedulerPassResult[] = [];
+    await runAllBusinesses(SERVER, {
+      perBusinessDeadlineMs: 60_000,
+      state: freshState(),
+      researchRunner: fakeRunner(calls),
+      onPass: (_id, result) => results.push(result),
+    });
+    expect(calls).toEqual([`sweep:${A}`, `start:${A}`]);
+    expect(results[0]!.webResearch).toEqual({ swept: 1, started: 2 });
+    expect(results[0]!.webResearchError).toBeNull();
+  });
+
+  it('a sweep that throws is isolated: starting still runs, the pass completes and says why', async () => {
+    await registerBusiness(A);
+    const calls: string[] = [];
+    const results: SchedulerPassResult[] = [];
+    const report = await runAllBusinesses(SERVER, {
+      perBusinessDeadlineMs: 60_000,
+      state: freshState(),
+      researchRunner: fakeRunner(calls, true),
+      onPass: (_id, result) => results.push(result),
+    });
+    expect(report.ran).toEqual([A]);
+    expect(calls).toEqual([`sweep:${A}`, `start:${A}`]);
+    expect(results[0]!.webResearch).toEqual({ swept: 0, started: 2 });
+    expect(results[0]!.webResearchError).toBe('sweep: db down');
+  });
+
+  it('no runner: the stage does not run, and the result says so with null', async () => {
+    await registerBusiness(A);
+    const results: SchedulerPassResult[] = [];
+    await runAllBusinesses(SERVER, { perBusinessDeadlineMs: 60_000, state: freshState(), onPass: (_id, r) => results.push(r) });
+    expect(results[0]!.webResearch).toBeNull();
+    expect(results[0]!.webResearchError).toBeNull();
+  });
+});

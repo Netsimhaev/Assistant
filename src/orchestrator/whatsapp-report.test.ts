@@ -1174,6 +1174,16 @@ describe('failedText', () => {
     expect(failedText('delegation_refused:not_permitted — she said no')).not.toContain('she said no');
   });
 
+  it('maps the web.research refusals to their own Hebrew sentence', () => {
+    const codes = ['research_not_boss_instruction', 'web_not_connected', 'web_research_cap', 'web_research_disabled'];
+    const texts = codes.map((code) => failedText(`${code} — x`));
+    for (const text of texts) {
+      expect(text).not.toBe(FAILED_GENERIC_TEXT);
+      expect(text).toMatch(/[א-ת]/);
+    }
+    expect(new Set(texts).size).toBe(codes.length);
+  });
+
   it('maps the one wired adapter’s own codes', () => {
     expect(failedText('no_recipient — אין נמען')).toContain('כתובת תקינה');
     expect(failedText('delivery_unknown — ambiguous')).toContain('לאשר אם ההודעה');
@@ -1519,6 +1529,63 @@ describe('reportWhatsAppJobs — document production (spec §4)', () => {
     // Control: the same job with no production row (the handler refused
     // before queueing) IS reported — the exclusion keys on the production.
     const refused = await producedJob(false);
+    const second = await withBusiness(BUSINESS, (db) => reportWhatsAppJobs(db, { messenger }));
+    expect(second.reported).toBe(1);
+    expect(messenger.sentJobIds).toEqual([refused]);
+  });
+});
+
+describe('reportWhatsAppJobs — web research (isolated browser part 1)', () => {
+  beforeEach(async () => {
+    await resetDatabase();
+    charterCounter = 0;
+  });
+
+  afterAll(async () => {
+    await closePool();
+  });
+
+  const RESEARCH_PLAN = Plan.parse({
+    goal: 'לחפש מחיר',
+    steps: [
+      {
+        id: 's1',
+        agent: 'ops.web',
+        intent: 'research',
+        toolName: 'web.research',
+        input: { question: 'כמה עולה מקדחה', maxSites: 3 },
+      },
+    ],
+  });
+
+  /** A closed WhatsApp-linked job whose only step is web.research; `queued` adds its run row. */
+  async function researchJob(queued: boolean): Promise<string> {
+    const bundle = await install();
+    const job = await jobInExecute(bundle);
+    await withBusiness(BUSINESS, (db) => bindPlanToJob(db, job.jobId, RESEARCH_PLAN));
+    await linkToWhatsApp(job.jobId);
+    if (queued) {
+      await testDb().query(
+        `INSERT INTO web_research_runs (business_id, run_id, job_id, question, max_sites)
+         VALUES ($1, $2, $3, 'כמה עולה מקדחה', 3)`,
+        [BUSINESS, `WR-${job.jobId}`, job.jobId],
+      );
+    }
+    await withBusiness(BUSINESS, (db) => transition(db, job.jobId, { to: 'verify', actor: 'orchestrator', reason: 'ran' }));
+    await withBusiness(BUSINESS, (db) => transition(db, job.jobId, { to: 'remember', actor: 'orchestrator', reason: 'r' }));
+    await withBusiness(BUSINESS, (db) => transition(db, job.jobId, { to: 'closed', actor: 'orchestrator', reason: 'queued' }));
+    return job.jobId;
+  }
+
+  it('a job whose only step is web.research and that queued a run is not reported — the research delivery is the report', async () => {
+    await researchJob(true);
+    const messenger = fakeMessenger();
+    const report = await withBusiness(BUSINESS, (db) => reportWhatsAppJobs(db, { messenger }));
+    expect(report.reported).toBe(0);
+    expect(messenger.sentTexts).toEqual([]);
+
+    // Control: the same job with no run row IS reported.
+    const refused = await researchJob(false);
     const second = await withBusiness(BUSINESS, (db) => reportWhatsAppJobs(db, { messenger }));
     expect(second.reported).toBe(1);
     expect(messenger.sentJobIds).toEqual([refused]);

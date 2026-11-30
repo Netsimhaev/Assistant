@@ -106,10 +106,10 @@ async function putFile(path: string, body = 'x'): Promise<void> {
   await writeFile(path, body);
 }
 
-function folders(businessId: string): { document: string; produced: string; inbox: string; save: string } {
+function folders(businessId: string): { document: string; produced: string; web: string; inbox: string; save: string } {
   const f = businessFolders(businessId);
   if (f.inbox === null || f.save === null) throw new Error('the test sets every root');
-  return { document: f.document, produced: f.produced, inbox: f.inbox, save: f.save };
+  return { document: f.document, produced: f.produced, web: f.web, inbox: f.inbox, save: f.save };
 }
 
 beforeAll(async () => {
@@ -158,6 +158,7 @@ describe('businessFolders', () => {
     const b = folders(ACME2);
     expect(a.document).toBe(join(config.documentRoot, ACME));
     expect(a.produced).toBe(join(config.documentRoot, 'produced', ACME));
+    expect(a.web).toBe(join(config.documentRoot, 'web', ACME));
     expect(a.inbox).toBe(join(config.documentInboxRoot ?? '', ACME));
     expect(a.save).toBe(join(config.documentSaveRoot ?? '', ACME));
     expect(b.document).toBe(join(config.documentRoot, ACME2));
@@ -422,6 +423,30 @@ describe('deleteBusinessFiles', () => {
     expect(await exists(join(folders(ACME2).inbox, 'working', 'other.pdf'))).toBe(true);
   });
 
+  it("business deletion removes DOCUMENT_ROOT/web/<id> — the research screenshots — and not acme-2's", async () => {
+    await putFile(join(config.documentRoot, 'web', ACME, 'RUN-1', 'SHOT-1.png'));
+    await putFile(join(config.documentRoot, 'web', ACME2, 'RUN-2', 'SHOT-2.png'));
+    await markDeleting(ACME);
+    const result = await deleteBusinessFiles(ACME);
+    expect(result).toEqual({ ok: true, removed: 1, failed: [] });
+    expect(await exists(folders(ACME).web)).toBe(false);
+    expect(await exists(join(config.documentRoot, 'web', ACME2, 'RUN-2', 'SHOT-2.png'))).toBe(true);
+  });
+
+  it('reports a web folder it could not remove under its own root label', async () => {
+    await putFile(join(folders(ACME).web, 'RUN-1', 'SHOT-1.png'));
+    await markDeleting(ACME);
+    const webFolder = folders(ACME).web;
+    const result = await deleteBusinessFiles(ACME, {
+      rm: async (path, options) => {
+        if (path === webFolder) throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+        await rm(path, options);
+      },
+    });
+    if (!result.ok) throw new Error(`refused: ${result.refusal}`);
+    expect(result.failed).toEqual([`DOCUMENT_ROOT/web/${ACME}`]);
+  });
+
   it('is a no-op on missing folders', async () => {
     await markDeleting(ACME);
     expect(await deleteBusinessFiles(ACME)).toEqual({ ok: true, removed: 0, failed: [] });
@@ -463,6 +488,9 @@ describe('finishDeletion', () => {
     await putFile(join(folders(ACME).produced, 'PROD-1', 'x.pdf'));
     expect(await finishDeletion(ACME)).toBe(false);
     await rm(folders(ACME).produced, { recursive: true, force: true });
+    await putFile(join(folders(ACME).web, 'RUN-1', 'SHOT-1.png'));
+    expect(await finishDeletion(ACME)).toBe(false);
+    await rm(folders(ACME).web, { recursive: true, force: true });
     // The save folder is not part of the check.
     await putFile(join(folders(ACME).save, 'kept.docx'));
     expect(await finishDeletion(ACME)).toBe(true);
@@ -517,6 +545,10 @@ describe('createBusiness — reusing a deleted id', () => {
     await expect(createBusiness(ACME, 'חדש')).rejects.toBeInstanceOf(TenancyError);
     expect(await getBusiness(ACME)).toBeNull();
     await rm(folders(ACME).produced, { recursive: true, force: true });
+    await putFile(join(config.documentRoot, 'web', ACME, 'RUN-1', 'SHOT-1.png'));
+    await expect(createBusiness(ACME, 'חדש')).rejects.toBeInstanceOf(TenancyError);
+    expect(await getBusiness(ACME)).toBeNull();
+    await rm(folders(ACME).web, { recursive: true, force: true });
     await createBusiness(ACME, 'חדש');
     expect(await getBusiness(ACME)).not.toBeNull();
   });

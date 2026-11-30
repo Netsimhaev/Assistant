@@ -38,7 +38,7 @@ export type ExitCheckResult = { ok: true } | { ok: false; reason: string };
 const fail = (reason: string): ExitCheckResult => ({ ok: false, reason });
 
 /** Drops invisible format characters (zero-width, bidi), then NFKC, then collapses whitespace. */
-function normalise(text: string): string {
+export function normalise(text: string): string {
   return text.replace(/\p{Cf}/gu, '').normalize('NFKC').replace(/\s+/g, ' ');
 }
 
@@ -59,7 +59,7 @@ function mentionsName(draftLower: string, nameLower: string): boolean {
 }
 
 /** Every maximal ASCII digit run, thousands commas removed, leading zeros dropped. */
-function digitRuns(text: string): string[] {
+export function digitRuns(text: string): string[] {
   let t = text;
   for (;;) {
     const next = t.replace(/(\d),(?=\d{3}(?!\d))/g, '$1');

@@ -6,6 +6,7 @@ import type { PlanStep } from '../domain/plan.js';
 import { listManagedContacts } from '../business/settings-contacts.js';
 import { MAX_SEND_AHEAD_MS, hasSendAt, readSendAt } from '../util/send-at.js';
 import { WA_ATTACHMENT_WITHOUT_CONVERSATION_HE, waAttachmentWithoutConversation, waCarriesAttachment } from '../domain/wa-attachment.js';
+import { waScreenshotProblem } from '../web/screenshot-binding.js';
 
 /**
  * Who an owner-ordered WhatsApp message may go to (task 13, H2): a contact the
@@ -79,14 +80,23 @@ export const SEND_AT_NOT_WHATSAPP = 'מועד שליחה אפשר לקבוע ר�
  *    never attaches a stored file, because the id could name any document of
  *    the business, a stranger's included, and the "yes" skips gate stages
  *    5–9. A `conversationId` does not change that — only a contact card's
- *    own job may attach (`jobIsCardOfConversation`, enforced in `runPlan`).
+ *    own job may attach (`jobIsCardOfConversation`, enforced in `runPlan`);
+ *  - `attachScreenshotId` (Task 12) is the one file an initiated message may
+ *    carry, and only when `instruction.jobId` is the job a research run
+ *    bound to that very screenshot (`waScreenshotProblem`). Absent a job id
+ *    — the instruction door and the re-ask, whose jobs no run ever bound —
+ *    it is always refused.
  */
 export async function waStepProblem(
   db: BusinessDb,
   step: PlanStep,
-  instruction: { text: string; textOrigin: InstructionTextOrigin },
+  instruction: { text: string; textOrigin: InstructionTextOrigin; jobId?: string },
   now: Date = new Date(),
 ): Promise<{ reason: string; audit: string } | null> {
+  const shot = await waScreenshotProblem(db, step.toolName, step.input, instruction.jobId);
+  if (shot !== null) {
+    return { reason: shot.he, audit: `step ${step.id} ${step.toolName} attachScreenshotId refused (${shot.code})` };
+  }
   if (step.toolName !== 'wa.send_message') {
     return hasSendAt(step.input)
       ? { reason: SEND_AT_NOT_WHATSAPP, audit: `step ${step.id} ${step.toolName} carries sendAt` }

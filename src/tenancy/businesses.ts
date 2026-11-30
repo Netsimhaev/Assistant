@@ -92,7 +92,7 @@ export async function createBusiness(id: string, displayName: string): Promise<v
   }
   // A business re-created with an old id starts empty (deletion spec). While
   // the old one is still being deleted its id is taken; once its row is gone,
-  // a file it left in any of its four folders — the save folder above all,
+  // a file it left in any of its five folders — the save folder above all,
   // which deletion never removes — would become the new business's. An empty
   // or missing folder does not block.
   const existing = await getBusiness(id);
@@ -103,7 +103,7 @@ export async function createBusiness(id: string, displayName: string): Promise<v
   }
   if (existing === null) {
     const folders = businessFolders(id);
-    for (const folder of [folders.document, folders.produced, folders.inbox, folders.save]) {
+    for (const folder of [folders.document, folders.produced, folders.web, folders.inbox, folders.save]) {
       if (folder !== null && (await countFilesUnder(folder)) > 0) {
         throw new TenancyError(
           `בשרת נשארו קבצים בתיקייה של המזהה ${id} מעסק קודם. ` +

@@ -45,6 +45,8 @@ function cleanResult(): SchedulerPassResult {
     },
     mailRetention: { scrubbed: 0 },
     mailRetentionError: null,
+    screenshotRetention: { deleted: 0, filesRemoved: 0, filesSkipped: 0 },
+    screenshotRetentionError: null,
     whatsappReport: null,
     whatsappError: null,
     autonomy: { promoted: [], demoted: [], errored: [] },
@@ -62,6 +64,8 @@ function cleanResult(): SchedulerPassResult {
     documentProductionsError: null,
     deliveriesReraised: null,
     deliveriesReraisedError: null,
+    webResearch: null,
+    webResearchError: null,
   };
 }
 

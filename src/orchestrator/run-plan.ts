@@ -41,6 +41,7 @@ import {
   waAttachmentWithoutConversation,
 } from '../domain/wa-attachment.js';
 import { jobIsCardOfConversation } from '../whatsapp/contact-conversations.js';
+import { waScreenshotProblem } from '../web/screenshot-binding.js';
 import type { BusinessDb } from '../db/pool.js';
 
 /**
@@ -333,6 +334,15 @@ export async function runPlan(db: BusinessDb, request: RunPlanRequest): Promise<
           reason: `step ${step.id}: ${resolved.reason}`,
         };
       }
+    }
+
+    // Task 12: a research screenshot goes out only from the job its run bound
+    // (`screenshotOfJob`). Checked for the whole plan, before anything is
+    // bound or a byte is read; `stepAttachments` checks it again on the
+    // effective payload right before the adapter call.
+    const shot = await waScreenshotProblem(db, step.toolName, step.input, job.jobId);
+    if (shot !== null) {
+      return { status: 'rejected', code: shot.code, reason: `step ${step.id}: ${shot.he}` };
     }
 
     // Defence in depth behind the instruction door's `waStepProblem`: a
@@ -884,6 +894,12 @@ async function stepAttachments(
   job: Job,
   documentRoot: string,
 ): Promise<ResolvedAttachment[]> {
+  // Task 12: a research screenshot, re-checked against THIS job's binding on
+  // the effective payload. No bytes are resolved here: the adapter reads the
+  // PNG under the business's screenshot folder and re-hashes it against
+  // `web_screenshots.sha256` itself.
+  const shot = await waScreenshotProblem(db, toolName, effectiveInput, job.jobId);
+  if (shot !== null) throw new StepChannelError(shot.code, shot.he, false);
   // WhatsApp to a client or supplier: `attachDocumentId` names ONE stored
   // document of this business; its bytes are re-read and re-hashed here.
   if (toolName === 'wa.send_message' && Object.hasOwn(effectiveInput, 'attachDocumentId')) {

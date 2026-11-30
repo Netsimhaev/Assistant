@@ -78,8 +78,10 @@ import { closeVerifiedJobs } from './verify.js';
 import { syncMeetings, type MeetingSyncResult } from '../meetings/sync.js';
 import type { CalendarClient } from '../calendar/types.js';
 import { scrubOldMailBodies } from './mail-retention.js';
+import { scrubOldScreenshots, type ScreenshotRetentionResult } from '../web/retention.js';
 import type { CloseVerifiedResult } from './verify.js';
 import type { Runtime } from './runtime.js';
+import type { ResearchRunner } from '../web/runner.js';
 
 export interface TickResult {
   /** Approvals whose fuse ran out on this tick. */
@@ -743,6 +745,16 @@ export interface SchedulerPassResult {
   mailRetention: { scrubbed: number } | null;
   mailRetentionError: string | null;
   /**
+   * The 90-day screenshot retention (`web/retention.ts`), run every pass right
+   * after the mail body retention, for the same reasons: not behind any
+   * switch (a screenshot taken while the browser WAS signed still ages out
+   * after it is revoked), one indexed query that finds nothing on an
+   * installation that never browsed. Null only when it threw —
+   * `screenshotRetentionError` then says why, and the pass goes on.
+   */
+  screenshotRetention: ScreenshotRetentionResult | null;
+  screenshotRetentionError: string | null;
+  /**
    * Null under the same switch as `whatsappDoor` above. Run after
    * `closeVerifiedJobs`, not before: a job the door opened and this very pass
    * ran all the way to `closed` must be reportable in the SAME pass, or the
@@ -859,6 +871,16 @@ export interface SchedulerPassResult {
    */
   deliveriesReraised: ReraiseResult | null;
   deliveriesReraisedError: string | null;
+  /**
+   * Web research (isolated browser): the runs this pass swept (stale lease →
+   * `interrupted`, delivered once) and the queued runs it started in the
+   * process's runner. `null` = did not run — no runner was handed in, or both
+   * halves threw. A half that threw counts 0 and `webResearchError` says
+   * which. The runs themselves are not in the pass: they live in the runner,
+   * outside its deadline.
+   */
+  webResearch: { swept: number; started: number } | null;
+  webResearchError: string | null;
 }
 
 /**
@@ -985,6 +1007,11 @@ export async function schedulerPass(
     calendarClient?: CalendarClient;
     /** Test seams for the production loop; production leaves them unset and uses the runtime's tools. */
     production?: Pick<RunProductionsOptions, 'drafter' | 'judge' | 'printer' | 'renderer' | 'onFinished' | 'documentRoot' | 'pdfAssets'>;
+    /**
+     * The process's research runner (`src/web/runner.ts`). The pass only
+     * sweeps and starts; absent, web research does not run on this pass.
+     */
+    researchRunner?: ResearchRunner;
   },
 ): Promise<SchedulerPassResult> {
   // Every stage below — the tick included — runs on a connection of its own
@@ -1320,6 +1347,38 @@ export async function schedulerPass(
   // field, and the judging step reads `judge` alone.
   const due = await stage((db) => runDueJobs(db, { ...options, runtime }));
 
+  // Web research, right after the plans: a `web.research` step that ran
+  // this very pass queued its run, and it starts now. Stale runs are swept
+  // first, so a slot a dead worker held is not counted twice. Only the start
+  // happens here — the run is a detached task in the runner, outside this
+  // pass and its deadline (spec §10.2). The delivery seams are this pass's:
+  // the messenger built from this pass's charter, and the email alert.
+  let webResearch: { swept: number; started: number } | null = null;
+  let webResearchError: string | null = null;
+  if (options.researchRunner !== undefined) {
+    const runner = options.researchRunner;
+    const delivery = {
+      messenger: whatsappMessenger,
+      ...(runtime.notify?.sendAlert !== undefined ? { sendAlert: runtime.notify.sendAlert } : {}),
+    };
+    // Two tries, not one: a sweep that fails must never skip the starting.
+    const errors: string[] = [];
+    let swept: number | null = null;
+    let started: number | null = null;
+    try {
+      swept = await runner.sweepStale(businessId, delivery);
+    } catch (err) {
+      errors.push(`sweep: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    try {
+      started = await runner.startQueued(businessId, delivery);
+    } catch (err) {
+      errors.push(`start: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    webResearch = swept === null && started === null ? null : { swept: swept ?? 0, started: started ?? 0 };
+    webResearchError = errors.length === 0 ? null : errors.join('; ');
+  }
+
   // Right after the plans (spec §5.5): a production `doc.produce` queued
   // this very pass is drafted now. Its own time budget bounds how long the
   // rest of the pass waits. Isolated like every other stage.
@@ -1478,6 +1537,15 @@ export async function schedulerPass(
     mailRetentionError = err instanceof Error ? err.message : String(err);
   }
 
+  // Screenshot retention — see `SchedulerPassResult.screenshotRetention`.
+  let screenshotRetention: ScreenshotRetentionResult | null = null;
+  let screenshotRetentionError: string | null = null;
+  try {
+    screenshotRetention = await stage((db) => scrubOldScreenshots(db, options.now ?? new Date()));
+  } catch (err) {
+    screenshotRetentionError = err instanceof Error ? err.message : String(err);
+  }
+
   // The report, right after `closeVerifiedJobs` — see
   // `SchedulerPassResult.whatsappReport`'s own docblock. Guarded on
   // `whatsappMessenger !== null`: that is `null` both when no gateway is
@@ -1581,6 +1649,8 @@ export async function schedulerPass(
     verified,
     mailRetention,
     mailRetentionError,
+    screenshotRetention,
+    screenshotRetentionError,
     whatsappReport,
     whatsappError,
     autonomy,
@@ -1598,6 +1668,8 @@ export async function schedulerPass(
     documentProductionsError,
     deliveriesReraised,
     deliveriesReraisedError,
+    webResearch,
+    webResearchError,
   };
 }
 

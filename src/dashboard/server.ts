@@ -125,6 +125,7 @@ import {
   handleCalendarSignPost,
   handleCalendarStatus,
 } from './calendar-connect.js';
+import { handleWebRevertPost, handleWebSignPost, handleWebStatus } from './web-connect.js';
 import {
   handleAutoReplyRevertPost,
   handleAutoReplySignPost,
@@ -157,6 +158,8 @@ import {
   handleLedgerSettingsGet,
   handleLedgerSettingsPost,
 } from './ledger-routes.js';
+import { handleResearchLive, RESEARCH_LIVE_PATH, type LiveAction } from './research-live-routes.js';
+import { handleResearchList, handleResearchShot, RESEARCH_PATH, RESEARCH_SHOT_PATH } from './research-routes.js';
 import { DESCRIPTION_SETTINGS_PATH, handleDescriptionGet, handleDescriptionPost } from './description-routes.js';
 import {
   PEOPLE_ACTION_PATH,
@@ -2280,6 +2283,7 @@ function planFingerprint(plan: ErasurePlan): string {
       .map((e) => `${e.kind}\u0000${e.calendarId}\u0000${e.eventId}\u0000${e.start ?? ''}`)
       .sort(),
     externalEventIds: [...plan.externalEventIds].sort(),
+    webRunIds: [...plan.webRunIds].sort(),
     contactSuggestionIds: [...plan.contactSuggestionIds].sort(),
     // Never deleted at the provider, but shown to the owner: a system that
     // joined between the preview and the confirm re-shows the preview.
@@ -3602,6 +3606,16 @@ async function route(
   if (method === 'POST' && pathname === '/connections/whatsapp-contacts/revert') {
     return handleWhatsAppContactsRevertPost(res, db, session, await readFormBody(req));
   }
+  // The isolated browser: sign + live binding in one transaction.
+  if (method === 'GET' && pathname === '/connections/web') {
+    return handleWebStatus(res, db, issueCsrfToken(session.sessionId));
+  }
+  if (method === 'POST' && pathname === '/connections/web/sign') {
+    return handleWebSignPost(res, db, session, await readFormBody(req));
+  }
+  if (method === 'POST' && pathname === '/connections/web/revert') {
+    return handleWebRevertPost(res, db, session, await readFormBody(req));
+  }
   // External systems: the owner signs what the technician drafted (Stage D).
   if (method === 'GET' && pathname === '/systems') return handleSystems(res, db);
   if (method === 'GET' && pathname === '/connections/external') {
@@ -3691,6 +3705,27 @@ async function route(
   }
 
   // The task ledger ("הפנקס"): list + owner actions, settings, critical rules.
+  // The web research screen (spec §6.6) and its screenshot route — GET only.
+  if (method === 'GET' && pathname === RESEARCH_PATH) return handleResearchList(res, db);
+  const researchShotMatch = RESEARCH_SHOT_PATH.exec(pathname);
+  if (method === 'GET' && researchShotMatch?.[1] !== undefined) {
+    const shotId = decodePathSegment(researchShotMatch[1]);
+    if (shotId === null) return notFound(res);
+    return handleResearchShot(res, db, shotId, documentRoot ?? config.documentRoot);
+  }
+  // The CAPTCHA live view (web research, spec §6.7): page and frame are GET, the rest POST.
+  const researchLiveMatch = RESEARCH_LIVE_PATH.exec(pathname);
+  if (researchLiveMatch?.[1] !== undefined) {
+    const liveRunId = decodePathSegment(researchLiveMatch[1]);
+    if (liveRunId === null) return notFound(res);
+    const action = (researchLiveMatch[2] ?? 'page') as LiveAction;
+    const isGet = action === 'page' || action === 'frame';
+    if (method === 'GET' && isGet) return handleResearchLive(res, db, session, liveRunId, action, null);
+    if (method === 'POST' && !isGet) {
+      return handleResearchLive(res, db, session, liveRunId, action, await readFormBody(req));
+    }
+    return notFound(res);
+  }
   if (method === 'GET' && pathname === '/ledger') return handleLedgerGet(res, db, session, requestUrl);
   if (method === 'GET' && pathname === '/ledger/settings') return handleLedgerSettingsGet(res, db, session);
   if (method === 'POST' && pathname === '/ledger/settings') {
